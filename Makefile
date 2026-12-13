@@ -59,6 +59,7 @@ export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
 
 .PHONY: all clean cia
+.DEFAULT_GOAL := all
 
 MAKEROM ?= makerom
 
