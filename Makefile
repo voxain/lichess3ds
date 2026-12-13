@@ -58,7 +58,13 @@ export _3DSXDEPS  := $(OUTPUT).smdh
 export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
 
-.PHONY: all clean
+.PHONY: all clean cia
+
+MAKEROM ?= makerom
+
+# Installable Home Menu title. Needs makerom (github.com/3DSGuy/Project_CTR).
+cia: all
+	$(MAKEROM) -f cia -o $(TARGET).cia -target t -elf $(TARGET).elf -rsf cia/app.rsf -icon $(TARGET).smdh
 
 PIECE_PNGS := $(addprefix gfx/,$(addsuffix .png,wP wN wB wR wQ wK bP bN bB bR bQ bK))
 
@@ -82,7 +88,7 @@ $(ROMFS)/cacert.pem:
 
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(ROMFS)/gfx
+	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(TARGET).cia $(ROMFS)/gfx
 
 #---------------------------------------------------------------------------------
 else

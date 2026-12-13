@@ -42,3 +42,72 @@ jobs:
         with:
           name: lichess3ds
           path: lichess3ds.3dsx
+
+      # Inputs for the .cia packaging job (runs outside the container).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cia-inputs
+          path: |
+            lichess3ds.elf
+            lichess3ds.smdh
+            romfs/
+            cia/app.rsf
+
+  release:
+    # Publishes a rolling release with an installable .cia and an FBI QR code.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MAKEROM_TAG: makerom-v0.19.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lichess3ds
+          path: out
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cia-inputs
+          path: pkg
+
+      - name: Get makerom
+        run: |
+          url=$(gh api "repos/3DSGuy/Project_CTR/releases/tags/$MAKEROM_TAG" \
+                 --jq '.assets[].browser_download_url' | grep -iE 'ubuntu|linux' | grep -ivE 'arm|aarch' | head -1)
+          echo "makerom asset: $url"
+          test -n "$url"
+          mkdir -p tools-bin && cd tools-bin
+          curl -fsSL -o makerom.zip "$url"
+          unzip -o makerom.zip
+          f=$(find . -type f -name 'makerom*' ! -name '*.zip' | head -1)
+          mv "$f" makerom-bin && chmod +x makerom-bin
+          ./makerom-bin 2>&1 | head -3 || true
+
+      - name: Build .cia
+        working-directory: pkg
+        run: |
+          ../tools-bin/makerom-bin -f cia -o ../out/lichess3ds.cia -target t \
+            -elf lichess3ds.elf -rsf cia/app.rsf -icon lichess3ds.smdh
+          ls -l ../out
+
+      - name: QR code for FBI
+        run: |
+          sudo apt-get install -y --no-install-recommends qrencode
+          qrencode -s 8 -m 2 -o out/lichess3ds-qr.png \
+            "https://github.com/${{ github.repository }}/releases/latest/download/lichess3ds.cia"
+
+      - name: Publish rolling release
+        run: |
+          gh release delete latest-build --yes --cleanup-tag || true
+          gh release create latest-build out/lichess3ds.cia out/lichess3ds.3dsx out/lichess3ds-qr.png \
+            --title "Latest build ($(git rev-parse --short HEAD))" \
+            --notes "Automatic build of $(git rev-parse HEAD).
+
+          Install: scan lichess3ds-qr.png with FBI (Remote Install -> Scan QR Code), or copy lichess3ds.3dsx to SD:/3ds/." \
+            --latest --target "$GITHUB_SHA"

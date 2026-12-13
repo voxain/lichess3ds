@@ -30,12 +30,23 @@ the AI. Bullet isn't possible. Engine help is forbidden, as on the website.
 
 ## Install
 
-1. Download `lichess3ds.3dsx` from this repo's **Actions** tab (latest successful run → Artifacts).
-2. Copy it to `SD:/3ds/` on your SD card.
-3. Give the app your token. Either:
-   - create `SD:/3ds/lichess3ds/token.txt` containing just the token, or
-   - start the app and tap **Type token** (it saves the token to that file).
-4. Launch **Lichess 3DS** from the Homebrew Launcher.
+**QR code (installs to the Home Menu):** in FBI, choose
+Remote Install → Scan QR Code and scan:
+
+![QR code for the latest lichess3ds.cia](https://github.com/voxain/lichess3ds/releases/latest/download/lichess3ds-qr.png)
+
+It always points at the newest build:
+`https://github.com/voxain/lichess3ds/releases/latest/download/lichess3ds.cia`
+
+**Homebrew Launcher instead:** download `lichess3ds.3dsx` from the
+[latest release](https://github.com/voxain/lichess3ds/releases/latest) and copy it to `SD:/3ds/`.
+
+Then give the app your token. Either:
+
+- create `SD:/3ds/lichess3ds/token.txt` containing just the token, or
+- start the app and tap **Type token** (it saves the token to that file).
+
+Then launch **Lichess 3DS** from the Home Menu, or from the Homebrew Launcher.
 
 The token gives access to your account, so keep the SD card file private. You can revoke the token on
 the Lichess website at any time.
@@ -57,7 +68,8 @@ the Lichess website at any time.
 
 ## Building
 
-The GitHub Actions workflow builds the `.3dsx` on every push, so you don't need a local toolchain.
+The GitHub Actions workflow builds on every push, so you don't need a local toolchain. Pushes to
+`main` also package a `.cia` with makerom and replace the `latest-build` release.
 
 To build locally, install [devkitPro](https://devkitpro.org/wiki/Getting_Started), then:
 
