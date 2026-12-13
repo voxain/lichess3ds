@@ -21,9 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install 3DS libraries
-        run: dkp-pacman -Sy --noconfirm --needed libctru citro3d citro2d 3ds-curl 3ds-mbedtls 3ds-zlib
-
       - name: Install host tools
         run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates librsvg2-bin
 
