@@ -1,0 +1,9 @@
+build/
+*.3dsx
+*.elf
+*.smdh
+*.map
+romfs/cacert.pem
+romfs/gfx/
+gfx/*.png
+test_host

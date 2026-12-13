@@ -1,0 +1,44 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tests (chess rules + JSON)
+        run: |
+          cc -O2 -Wall -Wextra -Isource tests/test_host.c source/chess.c source/json.c -o test_host
+          ./test_host
+
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install 3DS libraries
+        run: dkp-pacman -Sy --noconfirm --needed libctru citro3d citro2d 3ds-curl 3ds-mbedtls 3ds-zlib
+
+      - name: Install host tools
+        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates librsvg2-bin
+
+      - name: Fetch CA certificate bundle
+        run: |
+          mkdir -p romfs
+          curl -fsSL -o romfs/cacert.pem https://curl.se/ca/cacert.pem
+
+      - name: Render piece set
+        run: sh tools/fetch_pieces.sh cburnett
+
+      - name: Build
+        run: make -j2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lichess3ds
+          path: lichess3ds.3dsx

@@ -1,0 +1,98 @@
+#---------------------------------------------------------------------------------
+# lichess3ds - build with devkitARM (devkitPro), libctru, citro2d and 3ds-curl.
+#---------------------------------------------------------------------------------
+.SUFFIXES:
+
+ifeq ($(strip $(DEVKITARM)),)
+$(error "Please set DEVKITARM in your environment. export DEVKITARM=<path to>devkitARM")
+endif
+
+TOPDIR ?= $(CURDIR)
+include $(DEVKITARM)/3ds_rules
+
+TARGET      := lichess3ds
+BUILD       := build
+SOURCES     := source
+INCLUDES    := source
+ROMFS       := romfs
+
+APP_TITLE       := Lichess 3DS
+APP_DESCRIPTION := Unofficial Lichess client
+APP_AUTHOR      := lichess3ds contributors
+
+ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+
+CFLAGS   := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH)
+CFLAGS   += $(INCLUDE) -D__3DS__
+ASFLAGS  := -g $(ARCH)
+LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+
+LIBS     := -lcitro2d -lcitro3d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lctru -lm
+LIBDIRS  := $(PORTLIBS) $(CTRULIB)
+
+#---------------------------------------------------------------------------------
+ifneq ($(BUILD),$(notdir $(CURDIR)))
+#---------------------------------------------------------------------------------
+
+export OUTPUT   := $(CURDIR)/$(TARGET)
+export TOPDIR   := $(CURDIR)
+export VPATH    := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
+export DEPSDIR  := $(CURDIR)/$(BUILD)
+
+CFILES          := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+export LD       := $(CC)
+export OFILES   := $(CFILES:.c=.o)
+
+export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+                   $(foreach dir,$(LIBDIRS),-I$(dir)/include) \
+                   -I$(CURDIR)/$(BUILD)
+export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
+
+ifneq (,$(wildcard icon.png))
+	export APP_ICON := $(TOPDIR)/icon.png
+else
+	export APP_ICON := $(CTRULIB)/default_icon.png
+endif
+
+export _3DSXDEPS  := $(OUTPUT).smdh
+export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
+export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
+
+.PHONY: all clean
+
+PIECE_PNGS := $(addprefix gfx/,$(addsuffix .png,wP wN wB wR wQ wK bP bN bB bR bQ bK))
+
+all: $(BUILD) $(ROMFS)/cacert.pem $(ROMFS)/gfx/pieces.t3x
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+
+$(BUILD):
+	@mkdir -p $@
+
+# Piece atlas: 12 sprites at 30x30 packed by tex3ds.
+$(ROMFS)/gfx/pieces.t3x: gfx/pieces.t3s $(PIECE_PNGS)
+	@mkdir -p $(ROMFS)/gfx
+	@echo pieces.t3x
+	@$(DEVKITPRO)/tools/bin/tex3ds -i gfx/pieces.t3s -o $@
+
+gfx/%.png:
+	@echo "Missing $@ - run tools/fetch_pieces.sh first" && false
+
+$(ROMFS)/cacert.pem:
+	@echo "Missing $(ROMFS)/cacert.pem - download it from https://curl.se/ca/cacert.pem" && false
+
+clean:
+	@echo clean ...
+	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(ROMFS)/gfx
+
+#---------------------------------------------------------------------------------
+else
+#---------------------------------------------------------------------------------
+
+$(OUTPUT).3dsx : $(OUTPUT).elf $(_3DSXDEPS)
+$(OUTPUT).elf  : $(OFILES)
+
+-include $(DEPSDIR)/*.d
+
+#---------------------------------------------------------------------------------
+endif
+#---------------------------------------------------------------------------------

@@ -1,0 +1,398 @@
+#include "net.h"
+
+#include <3ds.h>
+#include <curl/curl.h>
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define API_BASE    "https://lichess.org"
+#define CA_PATH     "romfs:/cacert.pem"
+#define USER_AGENT  "lichess3ds/0.1 (Nintendo 3DS homebrew)"
+#define SOC_SIZE    0x100000
+#define STACK_SIZE  0x20000
+
+/* ---------- small growable buffer ---------- */
+
+typedef struct { char *p; size_t len, cap; } Buf;
+
+static int buf_add(Buf *b, const char *d, size_t n)
+{
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 1024;
+        while (nc < b->len + n + 1) nc *= 2;
+        char *np = realloc(b->p, nc);
+        if (!np) return 0;
+        b->p = np;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->len, d, n);
+    b->len += n;
+    b->p[b->len] = 0;
+    return 1;
+}
+
+static char *dupn(const char *s, size_t n)
+{
+    char *r = malloc(n + 1);
+    if (r) { memcpy(r, s, n); r[n] = 0; }
+    return r;
+}
+
+/* ---------- globals ---------- */
+
+static u32 *g_soc_buf;
+static char g_auth[200];
+static s32 g_prio = 0x31;
+static int g_core = -2;
+
+static LightLock g_qlock;
+static Msg *g_qhead, *g_qtail;
+
+static void push_msg(int kind, int tag, int gen, long code, char *data, size_t len)
+{
+    Msg *m = calloc(1, sizeof *m);
+    if (!m) { free(data); return; }
+    m->kind = kind; m->tag = tag; m->gen = gen; m->code = code;
+    m->data = data; m->len = len;
+    LightLock_Lock(&g_qlock);
+    if (g_qtail) g_qtail->next = m; else g_qhead = m;
+    g_qtail = m;
+    LightLock_Unlock(&g_qlock);
+}
+
+void msg_free(Msg *m)
+{
+    if (!m) return;
+    free(m->data);
+    free(m);
+}
+
+static Thread spawn(ThreadFunc fn, void *arg)
+{
+    Thread t = NULL;
+    if (g_core != -2) t = threadCreate(fn, arg, STACK_SIZE, g_prio, g_core, false);
+    if (!t) t = threadCreate(fn, arg, STACK_SIZE, g_prio, -2, false);
+    return t;
+}
+
+/* ---------- curl helpers ---------- */
+
+static struct curl_slist *make_headers(const char *accept)
+{
+    struct curl_slist *h = NULL;
+    if (g_auth[0]) h = curl_slist_append(h, g_auth);
+    if (accept) h = curl_slist_append(h, accept);
+    return h;
+}
+
+static void setup_handle(CURL *c, const char *method, const char *path, const char *body,
+                         struct curl_slist *hdrs)
+{
+    char url[512];
+    snprintf(url, sizeof url, "%s%s", API_BASE, path);
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, USER_AGENT);
+    curl_easy_setopt(c, CURLOPT_CAINFO, CA_PATH);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    if (!strcmp(method, "POST")) {
+        curl_easy_setopt(c, CURLOPT_POST, 1L);
+        curl_easy_setopt(c, CURLOPT_COPYPOSTFIELDS, body ? body : "");
+    } else if (!strcmp(method, "GET")) {
+        curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
+    } else {
+        curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
+    }
+}
+
+static size_t write_buf(char *d, size_t sz, size_t n, void *ud)
+{
+    return buf_add((Buf *)ud, d, sz * n) ? sz * n : 0;
+}
+
+/* ---------- async request worker ---------- */
+
+typedef struct Job {
+    int tag, gen;
+    char method[8];
+    char path[256];
+    char *body;
+    struct Job *next;
+} Job;
+
+static Job *g_jhead, *g_jtail;
+static LightLock g_jlock;
+static LightEvent g_jev;
+static volatile int g_quit;
+static Thread g_worker;
+
+static void worker_main(void *arg)
+{
+    (void)arg;
+    CURL *c = curl_easy_init();
+    while (!g_quit) {
+        LightEvent_Wait(&g_jev);
+        for (;;) {
+            LightLock_Lock(&g_jlock);
+            Job *j = g_jhead;
+            if (j) { g_jhead = j->next; if (!g_jhead) g_jtail = NULL; }
+            LightLock_Unlock(&g_jlock);
+            if (!j) break;
+
+            Buf b = {0};
+            long code = 0;
+            if (c) {
+                curl_easy_reset(c);
+                struct curl_slist *h = make_headers("Accept: application/json");
+                setup_handle(c, j->method, j->path, j->body, h);
+                curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_buf);
+                curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
+                curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
+                CURLcode rc = curl_easy_perform(c);
+                curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+                if (rc != CURLE_OK) {
+                    code = -(long)rc;
+                    free(b.p);
+                    const char *e = curl_easy_strerror(rc);
+                    b.p = dupn(e, strlen(e));
+                    b.len = strlen(e);
+                }
+                curl_slist_free_all(h);
+            } else {
+                code = -1;
+            }
+            push_msg(MSG_HTTP, j->tag, j->gen, code, b.p, b.len);
+            free(j->body);
+            free(j);
+            if (g_quit) break;
+        }
+    }
+    if (c) curl_easy_cleanup(c);
+}
+
+void net_request(int tag, int gen, const char *method, const char *path, const char *body)
+{
+    Job *j = calloc(1, sizeof *j);
+    if (!j) return;
+    j->tag = tag;
+    j->gen = gen;
+    snprintf(j->method, sizeof j->method, "%s", method);
+    snprintf(j->path, sizeof j->path, "%s", path);
+    j->body = body ? dupn(body, strlen(body)) : NULL;
+    LightLock_Lock(&g_jlock);
+    if (g_jtail) g_jtail->next = j; else g_jhead = j;
+    g_jtail = j;
+    LightLock_Unlock(&g_jlock);
+    LightEvent_Signal(&g_jev);
+}
+
+/* ---------- streams ---------- */
+
+typedef struct Stream {
+    int tag, gen;
+    volatile int stop;
+    volatile int done;
+    Thread th;
+    char method[8];
+    char path[256];
+    char *body;
+    Buf line;
+    struct Stream *next; /* graveyard link */
+} Stream;
+
+static Stream *g_slots[NET_MAX_STREAMS];
+static Stream *g_graveyard;
+static int g_gen_counter;
+
+static size_t stream_write(char *d, size_t sz, size_t n, void *ud)
+{
+    Stream *s = ud;
+    size_t total = sz * n, i = 0;
+    if (s->stop) return 0;
+    while (i < total) {
+        char *nl = memchr(d + i, '\n', total - i);
+        size_t chunk = nl ? (size_t)(nl - (d + i)) : total - i;
+        if (chunk && !buf_add(&s->line, d + i, chunk)) return 0;
+        i += chunk;
+        if (nl) {
+            i++; /* skip '\n' */
+            size_t len = s->line.len;
+            while (len && (s->line.p[len - 1] == '\r' || s->line.p[len - 1] == ' ')) len--;
+            if (len) push_msg(MSG_LINE, s->tag, s->gen, 0, dupn(s->line.p, len), len);
+            s->line.len = 0;
+        }
+    }
+    return total;
+}
+
+static int stream_progress(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d)
+{
+    (void)a; (void)b; (void)c; (void)d;
+    return ((Stream *)ud)->stop ? 1 : 0;
+}
+
+static void stream_main(void *arg)
+{
+    Stream *s = arg;
+    long code = 0;
+    char *err = NULL;
+    CURL *c = curl_easy_init();
+    if (c) {
+        struct curl_slist *h = make_headers("Accept: application/x-ndjson");
+        setup_handle(c, s->method, s->path, s->body, h);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, stream_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, s);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, stream_progress);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, s);
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        /* Lichess sends keep-alive newlines every few seconds; 60s of silence = dead link. */
+        curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+        CURLcode rc = curl_easy_perform(c);
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+        if (rc != CURLE_OK) {
+            code = -(long)rc;
+            const char *e = curl_easy_strerror(rc);
+            err = dupn(e, strlen(e));
+        }
+        curl_slist_free_all(h);
+        curl_easy_cleanup(c);
+    } else {
+        code = -1;
+    }
+    if (!s->stop) {
+        if (s->line.len) push_msg(MSG_LINE, s->tag, s->gen, 0, dupn(s->line.p, s->line.len), s->line.len);
+        push_msg(MSG_STREAM_END, s->tag, s->gen, code, err, err ? strlen(err) : 0);
+    } else {
+        free(err);
+    }
+    s->done = 1;
+}
+
+static void stream_free(Stream *s)
+{
+    threadJoin(s->th, U64_MAX);
+    threadFree(s->th);
+    free(s->body);
+    free(s->line.p);
+    free(s);
+}
+
+static void reap(int wait)
+{
+    Stream **pp = &g_graveyard;
+    while (*pp) {
+        Stream *s = *pp;
+        if (s->done || wait) {
+            *pp = s->next;
+            stream_free(s);
+        } else {
+            pp = &s->next;
+        }
+    }
+}
+
+void net_stream_stop(int tag)
+{
+    if (tag < 0 || tag >= NET_MAX_STREAMS || !g_slots[tag]) return;
+    Stream *s = g_slots[tag];
+    g_slots[tag] = NULL;
+    s->stop = 1;
+    s->next = g_graveyard; /* joined later, without blocking the UI */
+    g_graveyard = s;
+}
+
+int net_stream_start(int tag, const char *method, const char *path, const char *body)
+{
+    if (tag < 0 || tag >= NET_MAX_STREAMS) return -1;
+    net_stream_stop(tag);
+    Stream *s = calloc(1, sizeof *s);
+    if (!s) return -1;
+    s->tag = tag;
+    s->gen = ++g_gen_counter;
+    snprintf(s->method, sizeof s->method, "%s", method);
+    snprintf(s->path, sizeof s->path, "%s", path);
+    s->body = body ? dupn(body, strlen(body)) : NULL;
+    s->th = spawn(stream_main, s);
+    if (!s->th) {
+        free(s->body);
+        free(s);
+        push_msg(MSG_STREAM_END, tag, g_gen_counter, -1, dupn("thread create failed", 20), 20);
+        return g_gen_counter;
+    }
+    g_slots[tag] = s;
+    return s->gen;
+}
+
+int net_stream_active(int tag)
+{
+    return tag >= 0 && tag < NET_MAX_STREAMS && g_slots[tag] && !g_slots[tag]->done;
+}
+
+Msg *net_poll(void)
+{
+    reap(0);
+    LightLock_Lock(&g_qlock);
+    Msg *m = g_qhead;
+    if (m) { g_qhead = m->next; if (!g_qhead) g_qtail = NULL; m->next = NULL; }
+    LightLock_Unlock(&g_qlock);
+    return m;
+}
+
+/* ---------- init / exit ---------- */
+
+void net_set_token(const char *token)
+{
+    if (token && token[0]) snprintf(g_auth, sizeof g_auth, "Authorization: Bearer %s", token);
+    else g_auth[0] = 0;
+}
+
+int net_init(void)
+{
+    LightLock_Init(&g_qlock);
+    LightLock_Init(&g_jlock);
+    LightEvent_Init(&g_jev, RESET_ONESHOT);
+
+    g_soc_buf = memalign(0x1000, SOC_SIZE);
+    if (!g_soc_buf) return -1;
+    if (R_FAILED(socInit(g_soc_buf, SOC_SIZE))) return -2;
+    /* Some mbedTLS builds pull entropy from these services; harmless if unused. */
+    sslcInit(0);
+    psInit();
+
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return -3;
+
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    g_prio = prio < 0x3F ? prio + 1 : 0x3F;
+    bool is_new = false;
+    APT_CheckNew3DS(&is_new);
+    g_core = is_new ? 2 : -2; /* New 3DS: give networking its own CPU core */
+
+    g_worker = spawn(worker_main, NULL);
+    return g_worker ? 0 : -4;
+}
+
+void net_exit(void)
+{
+    for (int i = 0; i < NET_MAX_STREAMS; i++) net_stream_stop(i);
+    reap(1);
+    if (g_worker) {
+        g_quit = 1;
+        LightEvent_Signal(&g_jev);
+        threadJoin(g_worker, U64_MAX);
+        threadFree(g_worker);
+        g_worker = NULL;
+    }
+    Msg *m;
+    while ((m = net_poll())) msg_free(m);
+    curl_global_cleanup();
+    psExit();
+    sslcExit();
+    socExit();
+    free(g_soc_buf);
+}
