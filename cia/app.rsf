@@ -46,6 +46,15 @@ AccessControlInfo:
   RunnableOnSleep               : false
   SpecialMemoryArrange          : true
 
+  # VRAM must be readable: opening the software keyboard (and other library applets)
+  # copies the screen out of VRAM. Without this the .cia crashes with a data abort
+  # at 0x1F4xxxxx ("Translation - Section") as soon as the keyboard opens.
+  MemoryMapping:
+    - 1f000000-1f5fffff:r
+
+  IORegisterMapping:
+    - 1ff00000-1ff7ffff
+
   SystemCallAccess:
     ControlMemory: 1
     QueryMemory: 2

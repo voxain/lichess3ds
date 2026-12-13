@@ -117,11 +117,12 @@ jobs:
 
       - name: Publish rolling release
         run: |
+          cp pkg/lichess3ds.elf out/lichess3ds-debug.elf   # for mapping crash addresses to code
           cp pkg/cia/banner.png out/preview-banner.png
           cp pkg/icon.png out/preview-icon.png
           cp pkg/gfx/splash.png out/preview-splash.png
           gh release delete latest-build --yes --cleanup-tag || true
-          gh release create latest-build out/lichess3ds.cia out/lichess3ds.3dsx out/lichess3ds-qr.png out/preview-*.png \
+          gh release create latest-build out/lichess3ds.cia out/lichess3ds.3dsx out/lichess3ds-qr.png out/preview-*.png out/lichess3ds-debug.elf \
             --title "Latest build ($(git rev-parse --short HEAD))" \
             --notes "Automatic build of $(git rev-parse HEAD).
 
