@@ -65,12 +65,22 @@ MAKEROM ?= makerom
 
 # Installable Home Menu title. Needs makerom (github.com/3DSGuy/Project_CTR).
 cia: all
-	$(MAKEROM) -f cia -o $(TARGET).cia -target t -elf $(TARGET).elf -rsf cia/app.rsf -icon $(TARGET).smdh
+	$(MAKEROM) -f cia -o $(TARGET).cia -target t -elf $(TARGET).elf -rsf cia/app.rsf -icon $(TARGET).smdh \
+		$(if $(wildcard cia/banner.bnr),-banner cia/banner.bnr)
 
 PIECE_PNGS := $(addprefix gfx/,$(addsuffix .png,wP wN wB wR wQ wK bP bN bB bR bQ bK))
 
-all: $(BUILD) $(ROMFS)/cacert.pem $(ROMFS)/gfx/pieces.t3x
+all: $(BUILD) $(ROMFS)/cacert.pem $(ROMFS)/gfx/pieces.t3x $(ROMFS)/gfx/splash.t3x
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+
+# Splash art (400x240, rendered by tools/render_art.sh).
+$(ROMFS)/gfx/splash.t3x: gfx/splash.t3s gfx/splash.png
+	@mkdir -p $(ROMFS)/gfx
+	@echo splash.t3x
+	@$(DEVKITPRO)/tools/bin/tex3ds -i gfx/splash.t3s -o $@
+
+gfx/splash.png:
+	@echo "Missing $@ - run tools/render_art.sh first" && false
 
 $(BUILD):
 	@mkdir -p $@
@@ -81,7 +91,7 @@ $(ROMFS)/gfx/pieces.t3x: gfx/pieces.t3s $(PIECE_PNGS)
 	@echo pieces.t3x
 	@$(DEVKITPRO)/tools/bin/tex3ds -i gfx/pieces.t3s -o $@
 
-gfx/%.png:
+$(PIECE_PNGS):
 	@echo "Missing $@ - run tools/fetch_pieces.sh first" && false
 
 $(ROMFS)/cacert.pem:

@@ -37,4 +37,9 @@ int  net_stream_active(int tag);
 Msg *net_poll(void);
 void msg_free(Msg *m);
 
+/* Thread-safe diagnostic log: SD:/3ds/lichess3ds/log.txt (rewritten each launch, never holds the token). */
+void applog_open(void);
+void applog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void applog_close(void);
+
 #endif

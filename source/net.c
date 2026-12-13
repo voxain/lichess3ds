@@ -3,7 +3,9 @@
 #include <3ds.h>
 #include <curl/curl.h>
 #include <malloc.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,6 +40,41 @@ static char *dupn(const char *s, size_t n)
     char *r = malloc(n + 1);
     if (r) { memcpy(r, s, n); r[n] = 0; }
     return r;
+}
+
+/* ---------- diagnostic log ---------- */
+
+#define LOG_DIR  "sdmc:/3ds/lichess3ds"
+#define LOG_PATH LOG_DIR "/log.txt"
+
+static FILE *g_log;
+static LightLock g_loglock;
+
+void applog_open(void)
+{
+    LightLock_Init(&g_loglock);
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(LOG_DIR, 0777);
+    g_log = fopen(LOG_PATH, "w");
+}
+
+void applog(const char *fmt, ...)
+{
+    if (!g_log) return;
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    LightLock_Lock(&g_loglock);
+    fprintf(g_log, "[%8llu] %s\n", (unsigned long long)osGetTime() % 100000000ULL, line);
+    fflush(g_log); /* survive a crash right after this line */
+    LightLock_Unlock(&g_loglock);
+}
+
+void applog_close(void)
+{
+    if (g_log) { fclose(g_log); g_log = NULL; }
 }
 
 /* ---------- globals ---------- */
@@ -99,6 +136,7 @@ static void setup_handle(CURL *c, const char *method, const char *path, const ch
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 16384L); /* keep per-connection buffers small */
     if (!strcmp(method, "POST")) {
         curl_easy_setopt(c, CURLOPT_POST, 1L);
         curl_easy_setopt(c, CURLOPT_COPYPOSTFIELDS, body ? body : "");
@@ -145,6 +183,7 @@ static void worker_main(void *arg)
 
             Buf b = {0};
             long code = 0;
+            applog("http %s %s: start", j->method, j->path);
             if (c) {
                 curl_easy_reset(c);
                 struct curl_slist *h = make_headers("Accept: application/json");
@@ -165,6 +204,7 @@ static void worker_main(void *arg)
             } else {
                 code = -1;
             }
+            applog("http %s %s: done, code %ld", j->method, j->path, code);
             push_msg(MSG_HTTP, j->tag, j->gen, code, b.p, b.len);
             free(j->body);
             free(j);
@@ -252,6 +292,7 @@ static void stream_main(void *arg)
         /* Lichess sends keep-alive newlines every few seconds; 60s of silence = dead link. */
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
         curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+        applog("stream %d %s: start", s->tag, s->path);
         CURLcode rc = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
         if (rc != CURLE_OK) {
@@ -259,6 +300,7 @@ static void stream_main(void *arg)
             const char *e = curl_easy_strerror(rc);
             err = dupn(e, strlen(e));
         }
+        applog("stream %d %s: ended, code %ld%s", s->tag, s->path, code, s->stop ? " (stopped)" : "");
         curl_slist_free_all(h);
         curl_easy_cleanup(c);
     } else {
@@ -359,21 +401,25 @@ int net_init(void)
 
     g_soc_buf = memalign(0x1000, SOC_SIZE);
     if (!g_soc_buf) return -1;
-    if (R_FAILED(socInit(g_soc_buf, SOC_SIZE))) return -2;
+    Result rc = socInit(g_soc_buf, SOC_SIZE);
+    applog("socInit: 0x%08lX", (unsigned long)rc);
+    if (R_FAILED(rc)) return -2;
     /* Some mbedTLS builds pull entropy from these services; harmless if unused. */
-    sslcInit(0);
-    psInit();
+    rc = sslcInit(0);
+    applog("sslcInit: 0x%08lX", (unsigned long)rc);
+    rc = psInit();
+    applog("psInit: 0x%08lX", (unsigned long)rc);
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return -3;
+    applog("curl: %s", curl_version());
 
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     g_prio = prio < 0x3F ? prio + 1 : 0x3F;
-    bool is_new = false;
-    APT_CheckNew3DS(&is_new);
-    g_core = is_new ? 2 : -2; /* New 3DS: give networking its own CPU core */
+    g_core = -2; /* same core as the app: the safe default for both .3dsx and .cia */
 
     g_worker = spawn(worker_main, NULL);
+    applog("worker thread: %s", g_worker ? "ok" : "FAILED");
     return g_worker ? 0 : -4;
 }
 

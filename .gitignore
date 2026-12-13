@@ -7,4 +7,9 @@ build/
 romfs/cacert.pem
 romfs/gfx/
 gfx/*.png
+art/pieces/
+icon.png
+cia/banner.png
+cia/banner.bnr
+cia/chime.wav
 test_host

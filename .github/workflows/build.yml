@@ -32,8 +32,19 @@ jobs:
       - name: Render piece set
         run: sh tools/fetch_pieces.sh cburnett
 
+      - name: Render icon, splash and banner
+        run: sh tools/render_art.sh
+
       - name: Build
         run: make -j2
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-preview
+          path: |
+            icon.png
+            gfx/splash.png
+            cia/banner.png
 
       - uses: actions/upload-artifact@v4
         with:
@@ -49,6 +60,7 @@ jobs:
             lichess3ds.smdh
             romfs/
             cia/app.rsf
+            cia/banner.png
 
   release:
     # Publishes a rolling release with an installable .cia and an FBI QR code.
@@ -86,11 +98,28 @@ jobs:
           mv "$f" makerom-bin && chmod +x makerom-bin
           ./makerom-bin 2>&1 | head -3 || true
 
+      - name: Home Menu banner (bannertool)
+        continue-on-error: true
+        run: |
+          url=$(gh api repos/Steveice10/bannertool/releases/latest --jq '.assets[].browser_download_url' | grep -i '\.zip$' | head -1)
+          echo "bannertool asset: $url"
+          mkdir -p bt && cd bt
+          curl -fsSL -o bannertool.zip "$url"
+          unzip -o -q bannertool.zip
+          bin=$(find . -type f -name bannertool -path '*linux*' | grep -E 'x86_64|x64|amd64' | head -1)
+          test -n "$bin" && chmod +x "$bin"
+          cd ..
+          python3 tools/make_chime.py pkg/cia/chime.wav
+          "bt/$bin" makebanner -i pkg/cia/banner.png -a pkg/cia/chime.wav -o pkg/cia/banner.bnr
+          ls -l pkg/cia/banner.bnr
+
       - name: Build .cia
         working-directory: pkg
         run: |
+          banner=""
+          if [ -f cia/banner.bnr ]; then banner="-banner cia/banner.bnr"; else echo "::warning::building .cia without a banner"; fi
           ../tools-bin/makerom-bin -f cia -o ../out/lichess3ds.cia -target t \
-            -elf lichess3ds.elf -rsf cia/app.rsf -icon lichess3ds.smdh
+            -elf lichess3ds.elf -rsf cia/app.rsf -icon lichess3ds.smdh $banner
           ls -l ../out
 
       - name: QR code for FBI

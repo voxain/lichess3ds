@@ -15,13 +15,12 @@ SIZE="${PIECE_SIZE:-30}"
 REF="${LILA_REF:-master}"
 
 cd "$(dirname "$0")/.."
-mkdir -p gfx
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+mkdir -p gfx art/pieces
 
+# The SVGs stay in art/pieces/ so tools/render_art.sh can use them for the icon, splash and banner.
 for p in wP wN wB wR wQ wK bP bN bB bR bQ bK; do
-    curl -fsSL "https://raw.githubusercontent.com/lichess-org/lila/$REF/public/piece/$SET/$p.svg" -o "$tmp/$p.svg"
-    rsvg-convert -w "$SIZE" -h "$SIZE" "$tmp/$p.svg" -o "gfx/$p.png"
+    curl -fsSL "https://raw.githubusercontent.com/lichess-org/lila/$REF/public/piece/$SET/$p.svg" -o "art/pieces/$p.svg"
+    rsvg-convert -w "$SIZE" -h "$SIZE" "art/pieces/$p.svg" -o "gfx/$p.png"
 done
 
 echo "Rendered piece set '$SET' at ${SIZE}px into gfx/"

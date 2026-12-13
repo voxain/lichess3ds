@@ -16,6 +16,9 @@
 #include "json.h"
 #include "net.h"
 
+/* Main-thread stack (the .3dsx default is only 32 KB). */
+u32 __stacksize__ = 0x40000;
+
 #define TOKEN_DIR  "sdmc:/3ds/lichess3ds"
 #define TOKEN_PATH TOKEN_DIR "/token.txt"
 #define MAX_PLY    1024
@@ -224,14 +227,21 @@ static int valid_id(const char *s)
 
 static int keyboard(const char *hint, const char *initial, char *out, size_t n, int password)
 {
-    SwkbdState kb;
-    swkbdInit(&kb, SWKBD_TYPE_WESTERN, 2, (int)n - 1);
+    static SwkbdState kb; /* static: keep the applet state off the stack */
+    static char buf[128];
+    memset(&kb, 0, sizeof kb);
+    memset(buf, 0, sizeof buf);
+    int maxlen = (int)n - 1;
+    if (maxlen > (int)sizeof buf - 1) maxlen = (int)sizeof buf - 1;
+    applog("keyboard: init (max %d)", maxlen);
+    swkbdInit(&kb, SWKBD_TYPE_WESTERN, 2, maxlen);
     swkbdSetHintText(&kb, hint);
-    if (initial) swkbdSetInitialText(&kb, initial);
+    if (initial && initial[0]) swkbdSetInitialText(&kb, initial);
     swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
     if (password) swkbdSetPasswordMode(&kb, SWKBD_PASSWORD_HIDE_DELAY);
-    char buf[128] = "";
+    applog("keyboard: launching applet");
     SwkbdButton b = swkbdInputText(&kb, buf, sizeof buf);
+    applog("keyboard: returned button %d, result %d, %u chars", (int)b, (int)swkbdGetResult(&kb), (unsigned)strlen(buf));
     if (b != SWKBD_BUTTON_CONFIRM) return 0;
     trim(buf);
     if (!buf[0]) return 0;
@@ -290,6 +300,7 @@ static void start_events(void)
 
 static void start_loading(void)
 {
+    applog("loading: GET /api/account");
     A.error[0] = 0;
     A.state = ST_LOADING;
     net_set_token(A.token);
@@ -851,6 +862,8 @@ static void process_net(void)
 enum { AL_LEFT = 0, AL_CENTER = 1, AL_RIGHT = 2, AL_VCENTER = 4 };
 
 static C2D_TextBuf g_tb;
+static C2D_SpriteSheet g_splash; /* romfs:/gfx/splash.t3x; NULL -> plain background */
+static u64 g_splash_until;
 
 static float text(float x, float y, float s, u32 col, int align, const char *str)
 {
@@ -949,7 +962,9 @@ static void input_token(u32 kd, const touchPosition *tp)
         char t[128];
         if (keyboard("Lichess API token (lip_...)", NULL, t, sizeof t, 0)) {
             copy(A.token, sizeof A.token, t);
-            if (!save_token(t)) toast("Couldn't save token to SD card");
+            int saved = save_token(t);
+            applog("token entered (%u chars), saved: %d", (unsigned)strlen(t), saved);
+            if (!saved) toast("Couldn't save token to SD card");
             start_loading();
         }
     } else if ((touch && hit(tp, 20, 90, 280, 56)) || (kd & KEY_Y)) {
@@ -960,8 +975,36 @@ static void input_token(u32 kd, const touchPosition *tp)
     }
 }
 
+static void draw_splash_image(void)
+{
+    if (g_splash) C2D_DrawImageAt(C2D_SpriteSheetGetImage(g_splash, 0), 0, 0, 0.5f, NULL, 1.0f, 1.0f);
+}
+
+static void top_splash(void)
+{
+    draw_splash_image();
+    text(388, 180, 0.9f, C_TEXT, AL_RIGHT, "Lichess 3DS");
+    text(388, 212, 0.45f, C_DIM, AL_RIGHT, "Unofficial client for lichess.org");
+}
+
+static void bottom_splash(void)
+{
+    /* Quiet checkerboard with a hint to skip */
+    for (int r = 0; r < 8; r++)
+        for (int f = 0; f < 11; f++)
+            rect(f * 30 - 5, r * 30, 30, 30, ((r + f) & 1) ? RGBA(0x26, 0x24, 0x21, 0xFF) : RGBA(0x1F, 0x1D, 0x1A, 0xFF));
+    text(160, 120, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "Tap or press any button");
+}
+
 static void top_loading(void)
 {
+    if (g_splash && !A.error[0]) {
+        draw_splash_image();
+        int dots = (int)(now_ms() / 400) % 4;
+        text(388, 180, 0.9f, C_TEXT, AL_RIGHT, "Lichess 3DS");
+        textf(388, 212, 0.45f, C_DIM, AL_RIGHT, "Connecting to lichess.org%.*s", dots, "...");
+        return;
+    }
     draw_header("Lichess for 3DS");
     if (A.error[0]) {
         text(200, 100, 0.55f, C_RED, AL_CENTER | AL_VCENTER, "Couldn't connect");
@@ -1636,7 +1679,12 @@ int main(void)
     C3D_RenderTarget *top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     C3D_RenderTarget *bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
     g_tb = C2D_TextBufNew(8192);
+    applog_open();
+    applog("lichess3ds starting");
     g_pieces = C2D_SpriteSheetLoad("romfs:/gfx/pieces.t3x");
+    g_splash = C2D_SpriteSheetLoad("romfs:/gfx/splash.t3x");
+    applog("pieces: %s, splash: %s", g_pieces ? "ok" : "missing", g_splash ? "ok" : "missing");
+    g_splash_until = g_splash ? osGetTime() + 2000 : 0;
 
     memset(&A, 0, sizeof A);
     A.tc_sel = 0;
@@ -1644,6 +1692,7 @@ int main(void)
     A.game.sel = -1;
 
     int nerr = net_init();
+    applog("net_init: %d", nerr);
     if (nerr) { A.state = ST_LOADING; snprintf(A.error, sizeof A.error, "Network init failed (%d)", nerr); }
     else if (load_token()) start_loading();
     else A.state = ST_TOKEN;
@@ -1655,6 +1704,11 @@ int main(void)
         hidTouchRead(&tp);
 
         if (!nerr) process_net();
+
+        /* Splash: shown for 2 s at launch (skippable), unless loading continues behind it. */
+        int splash = g_splash_until && now_ms() < g_splash_until;
+        if (splash && (kd & (KEY_TOUCH | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_START))) { g_splash_until = 0; splash = 0; kd = 0; }
+        if (splash) kd = 0;
 
         switch (A.state) {
         case ST_TOKEN: input_token(kd, &tp); break;
@@ -1673,6 +1727,14 @@ int main(void)
 
         C2D_TargetClear(top, C_BG);
         C2D_SceneBegin(top);
+        if (splash) {
+            top_splash();
+            C2D_TargetClear(bot, C_BG);
+            C2D_SceneBegin(bot);
+            bottom_splash();
+            C3D_FrameEnd(0);
+            continue;
+        }
         switch (A.state) {
         case ST_TOKEN: top_token(); break;
         case ST_LOADING: top_loading(); break;
@@ -1701,9 +1763,12 @@ int main(void)
         C3D_FrameEnd(0);
     }
 
+    applog("exiting");
     if (!nerr) net_exit();
     C2D_TextBufDelete(g_tb);
     if (g_pieces) C2D_SpriteSheetFree(g_pieces);
+    if (g_splash) C2D_SpriteSheetFree(g_splash);
+    applog_close();
     C2D_Fini();
     C3D_Fini();
     romfsExit();
