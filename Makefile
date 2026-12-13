@@ -92,9 +92,6 @@ $(ROMFS)/gfx/splash.t3x: gfx/splash.t3s gfx/splash.png
 gfx/splash.png:
 	@echo "Missing $@ - run tools/render_art.py first" && false
 
-$(BUILD):
-	@mkdir -p $@
-
 # Piece atlas: 12 sprites at 30x30 packed by tex3ds.
 $(ROMFS)/gfx/pieces.t3x: gfx/pieces.t3s $(PIECE_PNGS)
 	@mkdir -p $(ROMFS)/gfx
