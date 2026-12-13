@@ -77,6 +77,7 @@ To build locally, install [devkitPro](https://devkitpro.org/wiki/Getting_Started
 dkp-pacman -S 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib
 curl -o romfs/cacert.pem https://curl.se/ca/cacert.pem   # TLS root certificates
 sh tools/fetch_pieces.sh cburnett                         # needs rsvg-convert (librsvg2-bin)
+python3 tools/render_art.py                               # icon, splash, banner art
 make
 ```
 
@@ -108,7 +109,15 @@ script (and the CI step). Sets with permissive licenses include `fantasy`, `spat
 (MIT, Maurizio Monge) and `rhosgfx` (CC0). See Lichess's
 [COPYING.md](https://github.com/lichess-org/lila/blob/master/COPYING.md) for every set's license.
 
+## Artwork
+
+The icon, splash screen and banner art in `art/*.svg` are composed from the same piece set and
+rendered at build time by `tools/render_art.py`. The app writes a diagnostic log to
+`SD:/3ds/lichess3ds/log.txt` on every launch (it never contains your token).
+
 ## Known limitations
+
+- No Home Menu banner yet: the `.cia` has an icon, but the top screen stays blank when it's selected
 
 - Standard chess only (no Chess960 or other variants)
 - No chat input (incoming chat messages show briefly)

@@ -73,14 +73,14 @@ PIECE_PNGS := $(addprefix gfx/,$(addsuffix .png,wP wN wB wR wQ wK bP bN bB bR bQ
 all: $(BUILD) $(ROMFS)/cacert.pem $(ROMFS)/gfx/pieces.t3x $(ROMFS)/gfx/splash.t3x
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
-# Splash art (400x240, rendered by tools/render_art.sh).
+# Splash art (400x240, rendered by tools/render_art.py).
 $(ROMFS)/gfx/splash.t3x: gfx/splash.t3s gfx/splash.png
 	@mkdir -p $(ROMFS)/gfx
 	@echo splash.t3x
 	@$(DEVKITPRO)/tools/bin/tex3ds -i gfx/splash.t3s -o $@
 
 gfx/splash.png:
-	@echo "Missing $@ - run tools/render_art.sh first" && false
+	@echo "Missing $@ - run tools/render_art.py first" && false
 
 $(BUILD):
 	@mkdir -p $@

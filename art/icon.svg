@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48">
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
   <!-- Home Menu icon. Pieces: cburnett by Colin M.L. Burnett (GPLv2+), fetched at build time. -->
   <defs>
     <linearGradient id="shade" x1="0" y1="0" x2="0" y2="1">
@@ -31,5 +31,5 @@
     <rect x="36" y="36" width="12" height="12" fill="#f0d9b5"/>
   </g>
   <rect width="48" height="48" fill="url(#shade)"/>
-  <image xlink:href="pieces/wN.svg" href="pieces/wN.svg" x="2" y="1" width="45" height="45" filter="url(#shadow)"/>
+  <piece name="wN" x="2" y="1" size="45" filter="url(#shadow)"/>
 </svg>

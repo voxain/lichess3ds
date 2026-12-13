@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="240" viewBox="0 0 400 240">
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240" viewBox="0 0 400 240">
   <!-- Top-screen splash. The app draws the title text over the dark band at the bottom. -->
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
@@ -56,8 +56,8 @@
     <rect x="360" y="140" width="40" height="40" fill="#b58863"/>
   </g>
   <rect x="160" y="0" width="240" height="240" fill="url(#fade)"/>
-  <image xlink:href="pieces/bK.svg" href="pieces/bK.svg" x="282" y="22" width="76" height="76" filter="url(#shadow)" opacity="0.95"/>
-  <image xlink:href="pieces/wQ.svg" href="pieces/wQ.svg" x="214" y="70" width="64" height="64" filter="url(#shadow)" opacity="0.9"/>
-  <image xlink:href="pieces/wN.svg" href="pieces/wN.svg" x="14" y="16" width="170" height="170" filter="url(#shadow)"/>
+  <piece name="bK" x="282" y="22" size="76" filter="url(#shadow)" opacity="0.95"/>
+  <piece name="wQ" x="214" y="70" size="64" filter="url(#shadow)" opacity="0.9"/>
+  <piece name="wN" x="14" y="16" size="170" filter="url(#shadow)"/>
   <rect x="0" y="150" width="400" height="90" fill="url(#band)"/>
 </svg>
