@@ -14,6 +14,11 @@ jobs:
         run: |
           cc -O2 -Wall -Wextra -Isource tests/test_host.c source/chess.c source/json.c -o test_host
           ./test_host
+      - name: Host tests (Stockfish wrapper)
+        run: |
+          g++ -O2 -std=c++11 -DNDEBUG -w -pthread -Iengine engine/engine_core.cpp engine/stockfish/*.cpp \
+            engine/stockfish/syzygy/*.cpp tests/host_port.cpp tests/test_engine.cpp -o test_engine
+          ./test_engine | grep -v '^info\|^bestmove'
 
   build:
     runs-on: ubuntu-latest
