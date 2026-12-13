@@ -266,6 +266,37 @@ void ui_icon(int icon, float cx, float cy, float s, u32 c, u32 bg)
     case ICON_NEXT:
         tri(cx - h * 0.55f, cy - h * 0.75f, cx - h * 0.55f, cy + h * 0.75f, cx + h * 0.55f, cy, c);
         break;
+    case ICON_TARGET:
+        C2D_DrawCircleSolid(cx, cy, 0.5f, h, c);
+        C2D_DrawCircleSolid(cx, cy, 0.5f, h - t, bg);
+        C2D_DrawCircleSolid(cx, cy, 0.5f, h * 0.58f, c);
+        C2D_DrawCircleSolid(cx, cy, 0.5f, h * 0.58f - t, bg);
+        C2D_DrawCircleSolid(cx, cy, 0.5f, h * 0.2f, c);
+        break;
+    case ICON_PUZZLE:
+        ui_rrect(cx - h * 0.8f, cy - h * 0.55f, h * 1.35f, h * 1.35f, 2, c);
+        C2D_DrawCircleSolid(cx - h * 0.12f, cy - h * 0.62f, 0.5f, h * 0.28f, c);   /* top knob */
+        C2D_DrawCircleSolid(cx + h * 0.62f, cy + h * 0.12f, 0.5f, h * 0.28f, c);   /* right knob */
+        C2D_DrawCircleSolid(cx - h * 0.12f, cy + h * 0.82f, 0.5f, h * 0.24f, bg);  /* bottom socket */
+        break;
+    case ICON_BULB:
+        C2D_DrawCircleSolid(cx, cy - h * 0.25f, 0.5f, h * 0.6f, c);
+        ui_rect(cx - h * 0.3f, cy + h * 0.2f, h * 0.6f, h * 0.35f, c);
+        ui_rect(cx - h * 0.28f, cy + h * 0.62f, h * 0.56f, t, c);
+        ui_rect(cx - h * 0.2f, cy + h * 0.85f, h * 0.4f, t, c);
+        break;
+    case ICON_EYE:
+        tri(cx - h, cy, cx, cy - h * 0.6f, cx + h, cy, c);
+        tri(cx - h, cy, cx, cy + h * 0.6f, cx + h, cy, c);
+        C2D_DrawCircleSolid(cx, cy, 0.5f, h * 0.42f, bg);
+        C2D_DrawCircleSolid(cx, cy, 0.5f, h * 0.24f, c);
+        break;
+    case ICON_CHART:
+        ui_rect(cx - h, cy + h * 0.8f, s, t, c);
+        ui_rect(cx - h * 0.75f, cy, h * 0.35f, h * 0.8f, c);
+        ui_rect(cx - h * 0.18f, cy - h * 0.6f, h * 0.35f, h * 1.4f, c);
+        ui_rect(cx + h * 0.4f, cy - h * 0.2f, h * 0.35f, h * 1.0f, c);
+        break;
     default: break;
     }
 }

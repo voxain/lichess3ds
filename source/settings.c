@@ -22,6 +22,8 @@ void settings_defaults(void)
     S.keep_awake = 1;
     S.drag = 1;
     S.ai_level = 2;
+    S.train_level = 4;
+    S.train_rating = S.train_evalbar = S.train_hints = S.train_bestmove = S.train_takebacks = 1;
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -54,6 +56,14 @@ void settings_load(void)
         else if (!strcmp(key, "color")) S.color = n;
         else if (!strcmp(key, "ai_level")) S.ai_level = n;
         else if (!strcmp(key, "friend_name")) snprintf(S.friend_name, sizeof S.friend_name, "%s", val);
+        else if (!strcmp(key, "train_level")) S.train_level = n;
+        else if (!strcmp(key, "train_color")) S.train_color = n;
+        else if (!strcmp(key, "train_tc")) S.train_tc = n;
+        else if (!strcmp(key, "train_rating")) S.train_rating = n;
+        else if (!strcmp(key, "train_evalbar")) S.train_evalbar = n;
+        else if (!strcmp(key, "train_hints")) S.train_hints = n;
+        else if (!strcmp(key, "train_bestmove")) S.train_bestmove = n;
+        else if (!strcmp(key, "train_takebacks")) S.train_takebacks = n;
     }
     fclose(f);
     S.volume = clampi(S.volume, 1, 10);
@@ -64,6 +74,9 @@ void settings_load(void)
     if (S.seek_tc < 0) S.seek_tc = 0;
     if (S.chal_tc < 0) S.chal_tc = 0;
     if (S.board_theme < 0) S.board_theme = 0;
+    S.train_level = clampi(S.train_level, 0, 9);
+    S.train_color = clampi(S.train_color, 0, 2);
+    if (S.train_tc < 0) S.train_tc = 0;
 }
 
 void settings_save(void)
@@ -73,8 +86,12 @@ void settings_save(void)
     FILE *f = fopen(SETTINGS_PATH, "w");
     if (!f) return;
     fprintf(f, "piece_set=%s\nboard_theme=%d\nsound=%d\nvolume=%d\nanim=%d\nlegal_hints=%d\ncoords=%d\n"
-               "keep_awake=%d\ndrag=%d\nseek_tc=%d\nchal_tc=%d\nrated=%d\ncolor=%d\nai_level=%d\nfriend_name=%s\n",
+               "keep_awake=%d\ndrag=%d\nseek_tc=%d\nchal_tc=%d\nrated=%d\ncolor=%d\nai_level=%d\nfriend_name=%s\n"
+               "train_level=%d\ntrain_color=%d\ntrain_tc=%d\ntrain_rating=%d\ntrain_evalbar=%d\ntrain_hints=%d\n"
+               "train_bestmove=%d\ntrain_takebacks=%d\n",
             S.piece_set, S.board_theme, S.sound, S.volume, S.anim, S.legal_hints, S.coords,
-            S.keep_awake, S.drag, S.seek_tc, S.chal_tc, S.rated, S.color, S.ai_level, S.friend_name);
+            S.keep_awake, S.drag, S.seek_tc, S.chal_tc, S.rated, S.color, S.ai_level, S.friend_name,
+            S.train_level, S.train_color, S.train_tc, S.train_rating, S.train_evalbar, S.train_hints,
+            S.train_bestmove, S.train_takebacks);
     fclose(f);
 }

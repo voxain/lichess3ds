@@ -58,7 +58,8 @@ int   ui_hit(const touchPosition *t, float x, float y, float w, float h);
 
 enum {
     ICON_PLAY, ICON_FRIENDS, ICON_CPU, ICON_LIST, ICON_MAIL, ICON_GEAR, ICON_POWER, ICON_FLAG, ICON_DRAW,
-    ICON_UNDO, ICON_FLIP, ICON_HOME, ICON_LIVE, ICON_AGAIN, ICON_BACK, ICON_TROPHY, ICON_PREV, ICON_NEXT
+    ICON_UNDO, ICON_FLIP, ICON_HOME, ICON_LIVE, ICON_AGAIN, ICON_BACK, ICON_TROPHY, ICON_PREV, ICON_NEXT,
+    ICON_TARGET, ICON_PUZZLE, ICON_BULB, ICON_EYE, ICON_CHART
 };
 /* s = icon box size in px; bg is used for cut-outs (e.g. the hole in the gear). */
 void  ui_icon(int icon, float cx, float cy, float s, u32 c, u32 bg);

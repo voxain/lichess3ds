@@ -9,6 +9,13 @@ An unofficial [Lichess](https://lichess.org) client for the Nintendo 3DS, writte
 - **Play online**: seek a rapid, classical or correspondence opponent in the lobby
 - **Challenge a friend** by username (blitz allowed for direct challenges)
 - **Play Stockfish**, levels 1-8, and **Again** to start another game with the same settings
+- **Training**: offline games against Stockfish 11 running on the 3DS, levels 1-10, untimed or with a
+  clock. Each coach feature has its own switch: move ratings (best ... blunder), eval bar, hints,
+  "best was" arrows after mistakes, and takebacks
+- **Game review**: after any finished game (Lichess or training), the 3DS analyses every move, marks
+  inaccuracies, mistakes and blunders, and shows the best continuation while you step through
+- **Puzzles**: the Lichess and Chess.com daily puzzles plus random Chess.com puzzles, with hints and
+  the solution on demand (played locally; results aren't sent to either site)
 - **My games**: resume ongoing games, including correspondence; the menu shows how many wait for you
 - **Incoming challenges**: accept or decline from anywhere (press X)
 - **Moves** by dragging pieces, tapping piece then square, or D-pad + A; smooth piece animation
@@ -21,6 +28,17 @@ An unofficial [Lichess](https://lichess.org) client for the Nintendo 3DS, writte
   board flip, automatic reconnect
 - **Safety nets**: leaving a live game, resigning, quitting and accepting a challenge mid-game all ask
   first; during live games the app keeps running with the lid closed (setting) so you don't drop out
+
+## Engine and fair play
+
+Training and review use Stockfish 11 on the device. Training games never touch Lichess, and review
+only runs on games that have already finished, so neither breaks the Board API rule against engine
+assistance. There is no engine help during live Lichess games.
+
+Stockfish 11 is used rather than a newer version because newer releases rely on a neural network that
+needs vector instructions the 3DS CPU doesn't have; the handcrafted evaluation of version 11 is far
+faster there. The engine uses about 25 MB of memory (less on an Old 3DS) and starts only when you open
+Training or Review.
 
 ## Lichess rules for third-party clients
 
@@ -76,6 +94,9 @@ the Lichess website at any time.
 | Board | ½ button | Offer or accept a draw |
 | Board | **Resign** / **Abort** | Resign, or abort before move 2 (asks first) |
 | Board | START / **Menu** | Back to the menu (asks first during a live game) |
+| Training | Bulb / Undo buttons | Hint (piece, then full move) / take back |
+| Puzzle | Bulb / eye / Retry buttons | Hint / show the solution / start over |
+| After a game | Review button | Analyse the game with Stockfish |
 | Anywhere | X | Incoming challenges |
 
 ## Files on the SD card
@@ -114,7 +135,9 @@ cc -O2 -Isource tests/test_host.c source/chess.c source/json.c -o test_host && .
 - `source/net.c`: libcurl worker thread, NDJSON streams, TLS session sharing and keep-alive
 - `source/sound.c`: NDSP playback of sounds synthesized at startup
 - `source/settings.c`: `settings.ini`
-- `source/chess.c`: move generation, FEN/UCI/SAN (verified with standard perft positions)
+- `source/chess.c`: move generation, FEN/UCI/SAN/PGN (verified with standard perft positions)
+- `engine/stockfish/`: Stockfish 11 (GPLv3) with a small, marked 3DS port layer (`port3ds.h`)
+- `engine/engine_core.cpp`, `engine/engine.c`: C wrapper and background worker for the engine
 - `source/json.c`: small JSON parser
 - `tools/fetch_pieces.sh`, `tools/render_art.py`, `art/*.svg`: build-time artwork
 
@@ -157,4 +180,9 @@ connection.
 - No chat input (incoming chat messages show briefly)
 - No premoves, and no "claim victory" button when the opponent leaves
 
-Not affiliated with Lichess.
+## License
+
+GPL-3.0 (see `LICENSE`), as required by Stockfish and the cburnett/merida piece sets.
+Stockfish is by the Stockfish developers (see `engine/stockfish/AUTHORS`).
+
+Not affiliated with Lichess or Chess.com.

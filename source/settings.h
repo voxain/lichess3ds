@@ -16,6 +16,16 @@ typedef struct {
     /* remembered game setup */
     int seek_tc, chal_tc, rated, color, ai_level;
     char friend_name[40];
+
+    /* training mode (offline vs Stockfish on the 3DS); every coach feature is separate */
+    int train_level;      /* 0..9 */
+    int train_color;      /* 0 random, 1 white, 2 black */
+    int train_tc;         /* index into TRAIN_TC, 0 = unlimited */
+    int train_rating;     /* rate each of your moves (best ... blunder) */
+    int train_evalbar;    /* eval bar */
+    int train_hints;      /* hint button */
+    int train_bestmove;   /* show the better move after a mistake */
+    int train_takebacks;  /* allow takebacks */
 } Settings;
 
 extern Settings S;
