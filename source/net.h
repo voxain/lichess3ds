@@ -33,7 +33,9 @@ void net_set_token(const char *token);
 void net_keepalive(int active);
 void net_warm_up(void);
 
-/* Fire-and-forget request; result arrives as MSG_HTTP. body is form-urlencoded (may be NULL). */
+/* Fire-and-forget request; result arrives as MSG_HTTP. body is form-urlencoded, or JSON when it starts
+ * with '{' (may be NULL). path is a Lichess API path, a full https:// URL (never gets the token), or
+ * "!/api/..." for a Lichess path sent without the token. */
 void net_request(int tag, int gen, const char *method, const char *path, const char *body);
 
 /* Start a long-lived NDJSON stream in slot `tag` (stops any previous one). Returns its gen. */

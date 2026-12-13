@@ -26,6 +26,10 @@ typedef struct {
     int train_hints;      /* hint button */
     int train_bestmove;   /* show the better move after a mistake */
     int train_takebacks;  /* allow takebacks */
+
+    /* puzzles */
+    int pz_theme, pz_diff;  /* indices into PZ_THEMES / PZ_DIFFS */
+    int pz_rated;           /* send Lichess puzzle results to the account (needs puzzle:write) */
 } Settings;
 
 extern Settings S;

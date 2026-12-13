@@ -5,8 +5,10 @@ import struct
 import sys
 import wave
 
-RATE = 44100
+# usage: make_chime.py out.wav [rate] [channels]   (Home Menu banners: 32728 Hz mono works well)
 out = sys.argv[1] if len(sys.argv) > 1 else "chime.wav"
+RATE = int(sys.argv[2]) if len(sys.argv) > 2 else 44100
+CHANNELS = int(sys.argv[3]) if len(sys.argv) > 3 else 2
 
 
 def tone(freq, start, length, total):
@@ -22,12 +24,12 @@ tone(659.25, 0.00, 0.9, samples)  # E5
 tone(987.77, 0.18, 1.0, samples)  # B5
 
 with wave.open(out, "wb") as w:
-    w.setnchannels(2)
+    w.setnchannels(CHANNELS)
     w.setsampwidth(2)
     w.setframerate(RATE)
     frames = bytearray()
     for s in samples:
         v = int(max(-1.0, min(1.0, s)) * 32767)
-        frames += struct.pack("<hh", v, v)
+        frames += struct.pack("<h", v) * CHANNELS
     w.writeframes(bytes(frames))
 print("wrote", out)

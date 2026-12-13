@@ -13,9 +13,14 @@ An unofficial [Lichess](https://lichess.org) client for the Nintendo 3DS, writte
   clock. Each coach feature has its own switch: move ratings (best ... blunder), eval bar, hints,
   "best was" arrows after mistakes, and takebacks
 - **Game review**: after any finished game (Lichess or training), the 3DS analyses every move, marks
-  inaccuracies, mistakes and blunders, and shows the best continuation while you step through
-- **Puzzles**: the Lichess and Chess.com daily puzzles plus random Chess.com puzzles, with hints and
-  the solution on demand (played locally; results aren't sent to either site)
+  inaccuracies, mistakes and blunders, gives each side an accuracy score (modelled on Lichess's), and
+  shows the best continuation while you step through
+- **Saved training games**: an unfinished training game is kept on the SD card; "Continue saved game"
+  picks it up
+- **Puzzles**: endless Lichess puzzles by theme (23 themes, 5 difficulties), the Lichess and Chess.com
+  daily puzzles and random Chess.com puzzles, with hints and the solution on demand. With
+  Settings > Rated puzzles on, Lichess puzzle results count toward your Lichess puzzle rating
+  (Chess.com's API is read-only, so those are always local)
 - **My games**: resume ongoing games, including correspondence; the menu shows how many wait for you
 - **Incoming challenges**: accept or decline from anywhere (press X)
 - **Moves** by dragging pieces, tapping piece then square, or D-pad + A; smooth piece animation
@@ -51,7 +56,8 @@ the AI. Bullet isn't possible. Engine help is forbidden, as on the website.
 - A 3DS / 2DS / New 3DS with custom firmware (Luma3DS)
 - Wi-Fi
 - A Lichess **personal API token** with these scopes:
-  `board:play`, `challenge:read`, `challenge:write`.
+  `board:play`, `challenge:read`, `challenge:write`
+  (add `puzzle:read` and `puzzle:write` if you want rated puzzles).
   Create it at <https://lichess.org/account/oauth/token>.
 - For sound: `SD:/3ds/dspfirm.cdc`, created once by running the DSP1 homebrew (most CFW setups have it)
 
@@ -165,6 +171,10 @@ GPL-compatible license. Licenses for every Lichess set are in
 The icon, splash screen and banner art in `art/*.svg` are composed from the cburnett pieces and
 rendered by `tools/render_art.py`. All sounds are synthesized in `source/sound.c`.
 
+The Home Menu banner (`.bnr`) is built by `tools/make_banner.py`, an independent Python implementation
+of the CBMD/CGFX/CWAV formats. Its fixed CGFX model header (`tools/banner/cgfx_header.bin`) comes from
+bannertool by Steveice10, MIT licensed (`tools/banner/LICENSE-bannertool.txt`).
+
 ## Latency
 
 Each move is an HTTPS request. Opening a new TLS connection costs about a second on 3DS hardware, so
@@ -175,7 +185,6 @@ connection.
 
 ## Known limitations
 
-- No Home Menu banner yet: the `.cia` has an icon, but the top screen stays blank when it's selected
 - Standard chess only (no Chess960 or other variants)
 - No chat input (incoming chat messages show briefly)
 - No premoves, and no "claim victory" button when the opponent leaves

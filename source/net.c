@@ -139,6 +139,7 @@ static Thread spawn(ThreadFunc fn, void *arg)
  * Lichess API path. The Lichess token is only ever sent to lichess.org. */
 static int is_lichess(const char *path)
 {
+    if (path[0] == '!') return 0; /* "!/api/..." = Lichess path sent without the token */
     return strncmp(path, "http", 4) != 0 || strncmp(path, API_BASE "/", sizeof(API_BASE)) == 0;
 }
 
@@ -154,6 +155,7 @@ static void setup_handle(CURL *c, const char *method, const char *path, const ch
                          struct curl_slist *hdrs)
 {
     char url[512];
+    if (path[0] == '!') path++;
     if (!strncmp(path, "http", 4)) snprintf(url, sizeof url, "%s", path);
     else snprintf(url, sizeof url, "%s%s", API_BASE, path);
     curl_easy_setopt(c, CURLOPT_URL, url);
@@ -220,6 +222,7 @@ static void worker_main(void *arg)
             if (c) {
                 curl_easy_reset(c);
                 struct curl_slist *h = make_headers("Accept: application/json", j->path);
+                if (j->body && j->body[0] == '{') h = curl_slist_append(h, "Content-Type: application/json");
                 setup_handle(c, j->method, j->path, j->body, h);
                 curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_buf);
                 curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);

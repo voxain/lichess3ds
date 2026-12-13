@@ -24,6 +24,7 @@ void settings_defaults(void)
     S.ai_level = 2;
     S.train_level = 4;
     S.train_rating = S.train_evalbar = S.train_hints = S.train_bestmove = S.train_takebacks = 1;
+    S.pz_diff = 2;
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -64,6 +65,9 @@ void settings_load(void)
         else if (!strcmp(key, "train_hints")) S.train_hints = n;
         else if (!strcmp(key, "train_bestmove")) S.train_bestmove = n;
         else if (!strcmp(key, "train_takebacks")) S.train_takebacks = n;
+        else if (!strcmp(key, "pz_theme")) S.pz_theme = n;
+        else if (!strcmp(key, "pz_diff")) S.pz_diff = n;
+        else if (!strcmp(key, "pz_rated")) S.pz_rated = n;
     }
     fclose(f);
     S.volume = clampi(S.volume, 1, 10);
@@ -77,6 +81,8 @@ void settings_load(void)
     S.train_level = clampi(S.train_level, 0, 9);
     S.train_color = clampi(S.train_color, 0, 2);
     if (S.train_tc < 0) S.train_tc = 0;
+    if (S.pz_theme < 0) S.pz_theme = 0;
+    S.pz_diff = clampi(S.pz_diff, 0, 4);
 }
 
 void settings_save(void)
@@ -88,10 +94,10 @@ void settings_save(void)
     fprintf(f, "piece_set=%s\nboard_theme=%d\nsound=%d\nvolume=%d\nanim=%d\nlegal_hints=%d\ncoords=%d\n"
                "keep_awake=%d\ndrag=%d\nseek_tc=%d\nchal_tc=%d\nrated=%d\ncolor=%d\nai_level=%d\nfriend_name=%s\n"
                "train_level=%d\ntrain_color=%d\ntrain_tc=%d\ntrain_rating=%d\ntrain_evalbar=%d\ntrain_hints=%d\n"
-               "train_bestmove=%d\ntrain_takebacks=%d\n",
+               "train_bestmove=%d\ntrain_takebacks=%d\npz_theme=%d\npz_diff=%d\npz_rated=%d\n",
             S.piece_set, S.board_theme, S.sound, S.volume, S.anim, S.legal_hints, S.coords,
             S.keep_awake, S.drag, S.seek_tc, S.chal_tc, S.rated, S.color, S.ai_level, S.friend_name,
             S.train_level, S.train_color, S.train_tc, S.train_rating, S.train_evalbar, S.train_hints,
-            S.train_bestmove, S.train_takebacks);
+            S.train_bestmove, S.train_takebacks, S.pz_theme, S.pz_diff, S.pz_rated);
     fclose(f);
 }

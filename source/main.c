@@ -38,14 +38,14 @@ enum { TAG_EVENTS = 0, TAG_GAME = 1, TAG_WAIT = 2 };
 /* Request tags */
 enum {
     REQ_ACCOUNT = 10, REQ_MOVE, REQ_RESIGN, REQ_ABORT, REQ_DRAW, REQ_CHALLENGE, REQ_AI,
-    REQ_PLAYING, REQ_ACCEPT, REQ_DECLINE, REQ_CANCEL, REQ_SEEK_CORR, REQ_TAKEBACK, REQ_PZ_LICHESS, REQ_PZ_CHESSCOM
+    REQ_PLAYING, REQ_ACCEPT, REQ_DECLINE, REQ_CANCEL, REQ_SEEK_CORR, REQ_TAKEBACK, REQ_PZ_LICHESS, REQ_PZ_CHESSCOM, REQ_PZ_SOLVE
 };
 
 typedef enum { ST_TOKEN, ST_LOADING, ST_MENU, ST_SETUP, ST_WAITING, ST_MYGAMES, ST_INCOMING, ST_SETTINGS, ST_GAME, ST_PUZZLES } State;
 enum { SETUP_SEEK, SETUP_FRIEND, SETUP_AI, SETUP_TRAIN, ACTION_PUZZLE };
 enum { WAIT_SEEK, WAIT_CHALLENGE, WAIT_AI, WAIT_ACCEPT, WAIT_SIMPLE };
 enum { ROW_USER, ROW_LEVEL, ROW_TC, ROW_COLOR, ROW_RATED, ROW_START, ROW_BACK,
-       ROW_T_RATING, ROW_T_EVAL, ROW_T_HINTS, ROW_T_BEST, ROW_T_TAKEBACK };
+       ROW_T_RATING, ROW_T_EVAL, ROW_T_HINTS, ROW_T_BEST, ROW_T_TAKEBACK, ROW_T_RESUME };
 typedef enum { MODAL_NONE, MODAL_LEAVE, MODAL_RESIGN, MODAL_QUIT, MODAL_ACCEPT_IN_GAME } ModalKind;
 
 typedef struct { const char *label; int minutes, inc, days; } TimeCtl;
@@ -82,6 +82,24 @@ enum { CLS_NONE, CLS_BEST, CLS_EXCELLENT, CLS_GOOD, CLS_INACCURACY, CLS_MISTAKE,
 static const char *CLS_NAME[] = {"", "Best move", "Excellent", "Good", "Inaccuracy", "Mistake", "Blunder"};
 static const char *CLS_MARK[] = {"", "!", "", "", "?!", "?", "??"};
 #define EVAL_UNKNOWN (-999999)
+
+/* Lichess puzzle themes (API "angle" keys) */
+typedef struct { const char *key, *label; } PzTheme;
+static const PzTheme PZ_THEMES[] = {
+    {"mix", "Healthy mix"}, {"mateIn1", "Mate in 1"}, {"mateIn2", "Mate in 2"}, {"mateIn3", "Mate in 3"},
+    {"fork", "Fork"}, {"pin", "Pin"}, {"skewer", "Skewer"}, {"discoveredAttack", "Discovered attack"},
+    {"hangingPiece", "Hanging piece"}, {"sacrifice", "Sacrifice"}, {"deflection", "Deflection"},
+    {"attraction", "Attraction"}, {"backRankMate", "Back rank mate"}, {"promotion", "Promotion"},
+    {"defensiveMove", "Defensive move"}, {"quietMove", "Quiet move"}, {"opening", "Opening"},
+    {"middlegame", "Middlegame"}, {"endgame", "Endgame"}, {"rookEndgame", "Rook endgame"},
+    {"pawnEndgame", "Pawn endgame"}, {"short", "Short (2 moves)"}, {"long", "Long (3+ moves)"},
+};
+#define N_PZ_THEMES (int)(sizeof PZ_THEMES / sizeof PZ_THEMES[0])
+static const char *PZ_DIFFS[] = {"easiest", "easier", "normal", "harder", "hardest"};
+static const char *PZ_DIFF_LABELS[] = {"Easiest", "Easier", "Normal", "Harder", "Hardest"};
+enum { PZS_LICHESS_DAILY, PZS_CHESSCOM_DAILY, PZS_CHESSCOM_RANDOM, PZS_LICHESS_THEME };
+
+#define TRAIN_SAVE "sdmc:/3ds/lichess3ds/training.sav"
 
 static const char *RATED_OPTS[] = {"Casual", "Rated"};
 static const char *COLOR_OPTS[] = {"Random", "White", "Black"};
@@ -163,6 +181,8 @@ typedef struct {
     int fb_ply;                        /* move with fresh coach feedback, -1 none */
     int hint_level, hint_ply, hints_used;
     int reviewing, reviewed, review_counts[2][7];
+    float accuracy[2];                 /* per side, after review; <0 unknown */
+    int pz_submitted;
     char pz_sol[40][6];
     int pz_n, pz_idx, pz_errors, pz_shown, pz_auto;
     u64 pz_reply_at;
@@ -206,7 +226,7 @@ static struct {
     int sleep_blocked;
     u64 rep_start, rep_last;
     int setup_scroll;
-    int pz_loading, pz_source;
+    int pz_loading, pz_source, pz_sel, pz_noauth_retry;
     char pz_error[96];
 } A;
 
@@ -218,6 +238,7 @@ static struct {
     int n;
     char title[64], info[96];
     int source;
+    char id[16], angle[24];
 } g_pz;
 
 static C2D_SpriteSheet g_pieces;  /* current piece set; NULL -> fallback discs */
@@ -514,10 +535,13 @@ static void enter_game(const char *id)
 
 static void job_clear(void);
 
+static void save_training(void);
+
 static void leave_game(void)
 {
     net_stream_stop(TAG_GAME);
     job_clear();
+    if (A.game.local == LOCAL_TRAIN) save_training();
     A.game.local = LOCAL_NONE;
     A.game.id[0] = 0;
     A.modal = MODAL_NONE;
@@ -586,6 +610,7 @@ static void start_ai(void)
 
 static void start_training(void);
 static void start_puzzle_from_saved(void);
+static void fetch_puzzle(int source);
 
 static void play_again(void)
 {
@@ -1041,7 +1066,53 @@ static void local_play(Move m, int dragged)
     g->sel = -1;
     g->hint_level = 0;
     game_rebuild();
-    if (g->local == LOCAL_TRAIN) local_check_end();
+    if (g->local == LOCAL_TRAIN) { local_check_end(); save_training(); }
+}
+
+/* Unfinished training games are kept on the SD card so they can be resumed. */
+static void save_training(void)
+{
+    Game *g = &A.game;
+    if (g->local != LOCAL_TRAIN) return;
+    if (g->over || !g->ply) { remove(TRAIN_SAVE); return; }
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(TOKEN_DIR, 0777);
+    FILE *f = fopen(TRAIN_SAVE, "w");
+    if (!f) return;
+    long wt = g->wtime, bt = g->btime;
+    if (!g->corr && g->ply >= 2) {           /* charge the side to move for time already used */
+        long el = (long)(now_ms() - g->stamp);
+        if (g->pos.side == WHITE) wt -= el; else bt -= el;
+    }
+    fprintf(f, "v1\ncolor=%d\nlevel=%d\ntc=%d\nwtime=%ld\nbtime=%ld\nmoves=%s\n", g->my_color, S.train_level, S.train_tc,
+            wt < 0 ? 0 : wt, bt < 0 ? 0 : bt, g->server_moves);
+    fclose(f);
+}
+
+static struct { int ok, color, level, tc, ply; long wtime, btime; char moves[MAX_PLY * 6]; } g_tsave;
+
+static int load_training_save(void)
+{
+    memset(&g_tsave, 0, sizeof g_tsave);
+    FILE *f = fopen(TRAIN_SAVE, "r");
+    if (!f) return 0;
+    static char line[MAX_PLY * 6 + 16];
+    int version = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strcmp(line, "v1")) version = 1;
+        else if (!strncmp(line, "color=", 6)) g_tsave.color = atoi(line + 6);
+        else if (!strncmp(line, "level=", 6)) g_tsave.level = atoi(line + 6);
+        else if (!strncmp(line, "tc=", 3)) g_tsave.tc = atoi(line + 3);
+        else if (!strncmp(line, "wtime=", 6)) g_tsave.wtime = atol(line + 6);
+        else if (!strncmp(line, "btime=", 6)) g_tsave.btime = atol(line + 6);
+        else if (!strncmp(line, "moves=", 6)) copy(g_tsave.moves, sizeof g_tsave.moves, line + 6);
+    }
+    fclose(f);
+    g_tsave.ply = count_tokens(g_tsave.moves);
+    g_tsave.ok = version == 1 && g_tsave.ply > 0 && g_tsave.level >= 0 && g_tsave.level < 10 &&
+                 g_tsave.tc >= 0 && g_tsave.tc < N_TRAIN_TC && (g_tsave.color == WHITE || g_tsave.color == BLACK);
+    return g_tsave.ok;
 }
 
 static int coach_wants_analysis(void)
@@ -1065,9 +1136,14 @@ static void train_user_move(Move m, int dragged)
     job_dispatch();
 }
 
+static int g_resuming;
+
 static void start_training(void)
 {
     Game *g = &A.game;
+    int resume = g_resuming && g_tsave.ok;
+    g_resuming = 0;
+    if (resume) { S.train_level = g_tsave.level; S.train_tc = g_tsave.tc; }
     net_stream_stop(TAG_GAME);
     engine_start();
     engine_cancel();
@@ -1079,7 +1155,7 @@ static void start_training(void)
     g->sel = -1;
     g->view_ply = -1;
     g->vcached = -1;
-    g->my_color = S.train_color == 1 ? WHITE : S.train_color == 2 ? BLACK : (int)(osGetTime() & 1);
+    g->my_color = resume ? g_tsave.color : S.train_color == 1 ? WHITE : S.train_color == 2 ? BLACK : (int)(osGetTime() & 1);
     g->flipped = g->my_color == BLACK;
     char me[56], bot[56];
     copy(me, sizeof me, A.my_name[0] ? A.my_name : "You");
@@ -1096,18 +1172,32 @@ static void start_training(void)
     g->pos = g->start;
     copy(g->status, sizeof g->status, "started");
     g->cursor = SQ(4, 1);
+    if (resume) {
+        copy(g->server_moves, sizeof g->server_moves, g_tsave.moves);
+        g->server_ply = g_tsave.ply;
+        if (!g->corr) { g->wtime = g_tsave.wtime; g->btime = g_tsave.btime; }
+    }
     game_rebuild();
+    g->shown_ply = g->sounded_ply = g->ply;
     g->loaded = 1;
     g->stamp = now_ms();
     A.game_seq++;
     A.last_action = SETUP_TRAIN;
+    if (resume) toast("Resumed your saved game");
     A.modal = MODAL_NONE;
     A.state = ST_GAME;
     settings_save();
     sound_play(SND_START);
     if (g->my_color == g->pos.side) train_turn_start();
-    else job_push(JOB_MOVE, 0);
+    else job_push(JOB_MOVE, g->ply);
     job_dispatch();
+}
+
+static void resume_training(void)
+{
+    if (!load_training_save()) { toast("The saved game couldn't be read"); return; }
+    g_resuming = 1;
+    start_training();
 }
 
 static void train_takeback(void)
@@ -1137,9 +1227,58 @@ static void train_takeback(void)
     g->reviewed = g->reviewing = 0;
     game_rebuild();
     g->stamp = now_ms();
+    save_training();
     if (side_at(g->ply) == g->my_color) train_turn_start();
     else job_push(JOB_MOVE, g->ply);
     job_dispatch();
+}
+
+/* Game accuracy per side, modelled on Lichess: each move scores
+ * 103.1668 * exp(-0.04354 * win%% lost) - 3.1669, and the game score averages a
+ * volatility-weighted mean with a harmonic mean of the move scores. */
+static void compute_accuracy(void)
+{
+    Game *g = &A.game;
+    g->accuracy[0] = g->accuracy[1] = -1;
+    if (g->ply < 2) return;
+    static float wp[MAX_PLY + 1];
+    for (int i = 0; i <= g->ply; i++) {
+        int e = g->eval_cp[i];
+        if (e == EVAL_UNKNOWN) return;
+        wp[i] = win_pct(e);
+    }
+    int win = g->ply / 10;
+    if (win < 2) win = 2;
+    if (win > 8) win = 8;
+    for (int side = 0; side < 2; side++) {
+        double wsum = 0, wacc = 0, inv = 0;
+        int n = 0;
+        for (int i = 0; i < g->ply; i++) {
+            if (side_at(i) != side) continue;
+            float before = side == WHITE ? wp[i] : 100 - wp[i];
+            float after = side == WHITE ? wp[i + 1] : 100 - wp[i + 1];
+            float loss = before - after;
+            if (loss < 0) loss = 0;
+            double acc = 103.1668 * exp(-0.04354 * loss) - 3.1669 + 1; /* +1 uncertainty bonus, as Lichess */
+            if (acc > 100) acc = 100;
+            if (acc < 0) acc = 0;
+            /* volatility: standard deviation of win% in a window around this move */
+            int a = i - win / 2 < 0 ? 0 : i - win / 2, b = a + win > g->ply ? g->ply : a + win;
+            double m = 0;
+            for (int k = a; k <= b; k++) m += wp[k];
+            m /= (b - a + 1);
+            double var = 0;
+            for (int k = a; k <= b; k++) var += (wp[k] - m) * (wp[k] - m);
+            double w = sqrt(var / (b - a + 1));
+            if (w < 0.5) w = 0.5;
+            if (w > 12) w = 12;
+            wsum += w;
+            wacc += w * acc;
+            inv += 1.0 / (acc > 0.5 ? acc : 0.5);
+            n++;
+        }
+        if (n) g->accuracy[side] = (float)((wacc / wsum + n / inv) / 2);
+    }
 }
 
 static void review_next(int after)
@@ -1155,6 +1294,7 @@ static void review_next(int after)
         classify(i, 0);
         g->review_counts[side_at(i)][g->cls[i]]++;
     }
+    compute_accuracy();
     toast("Review ready: step through the moves with " G_L " " G_R);
     sound_play(SND_NOTIFY);
 }
@@ -1170,6 +1310,19 @@ static void start_review(void)
     job_dispatch();
 }
 
+/* Records a Lichess puzzle result on the account (optional; needs puzzle:write). */
+static void puzzle_submit(int win)
+{
+    Game *g = &A.game;
+    if (!S.pz_rated || g->pz_submitted || (g_pz.source != PZS_LICHESS_DAILY && g_pz.source != PZS_LICHESS_THEME) || !g_pz.id[0])
+        return;
+    g->pz_submitted = 1;
+    char path[96], body[128];
+    snprintf(path, sizeof path, "/api/puzzle/batch/%s", g_pz.angle[0] ? g_pz.angle : "mix");
+    snprintf(body, sizeof body, "{\"solutions\":[{\"id\":\"%s\",\"win\":%s,\"rated\":true}]}", g_pz.id, win ? "true" : "false");
+    net_request(REQ_PZ_SOLVE, 0, "POST", path, body);
+}
+
 static void puzzle_solved(void)
 {
     Game *g = &A.game;
@@ -1179,6 +1332,7 @@ static void puzzle_solved(void)
     copy(g->status, sizeof g->status, "solved");
     sound_play(SND_END);
     if (!g->pz_shown) toast(g->pz_errors ? "Solved!" : "Solved on the first try!");
+    puzzle_submit(!g->pz_errors && !g->pz_shown && !g->hints_used);
 }
 
 static void puzzle_try(Move m, int dragged)
@@ -1273,6 +1427,7 @@ static void puzzle_show_solution(void)
     if (g->over) return;
     g->pz_shown = 1;
     g->pz_auto = 1;
+    puzzle_submit(0);
     g->pz_reply_at = now_ms() + 200;
     g->hint_level = 0;
 }
@@ -1471,6 +1626,7 @@ static int load_lichess_puzzle(const char *body, char *err, size_t en)
     for (JNode *e = sol->child; e && g_pz.n < 40; e = e->next)
         if (e->type == J_STR) copy(g_pz.sol[g_pz.n++], sizeof g_pz.sol[0], e->str);
     copy(g_pz.title, sizeof g_pz.title, "Lichess daily puzzle");
+    copy(g_pz.id, sizeof g_pz.id, json_str(pz, "id", ""));
     char themes[64] = "";
     JNode *th = json_get(pz, "themes");
     int k = 0;
@@ -1515,7 +1671,15 @@ static void fetch_puzzle(int source)
     A.pz_loading = 1;
     A.pz_source = source;
     A.pz_error[0] = 0;
-    if (source == 0) net_request(REQ_PZ_LICHESS, 0, "GET", "/api/puzzle/daily", NULL);
+    if (source == PZS_LICHESS_THEME) {
+        if (S.pz_theme >= N_PZ_THEMES) S.pz_theme = 0;
+        char path[128];
+        /* With "rated puzzles" on, ask as the user (puzzles they haven't seen, matched to their
+         * puzzle rating); otherwise anonymously, so a token without puzzle scopes still works. */
+        snprintf(path, sizeof path, "%s/api/puzzle/next?angle=%s&difficulty=%s", S.pz_rated && !A.pz_noauth_retry ? "" : "!",
+                 PZ_THEMES[S.pz_theme].key, PZ_DIFFS[S.pz_diff % 5]);
+        net_request(REQ_PZ_LICHESS, PZS_LICHESS_THEME, "GET", path, NULL);
+    } else if (source == 0) net_request(REQ_PZ_LICHESS, 0, "GET", "/api/puzzle/daily", NULL);
     else net_request(REQ_PZ_CHESSCOM, source, "GET", source == 2 ? "https://api.chess.com/pub/puzzle/random" : "https://api.chess.com/pub/puzzle", NULL);
 }
 
@@ -1584,13 +1748,43 @@ static void handle_http(const Msg *m)
         else { go_menu(); toast("%s", err); }
         break;
     case REQ_PZ_LICHESS: case REQ_PZ_CHESSCOM: {
-        if (A.state != ST_PUZZLES || !A.pz_loading) break;
+        if (!A.pz_loading) break;
         A.pz_loading = 0;
-        if (!ok) { copy(A.pz_error, sizeof A.pz_error, err); sound_play(SND_ERROR); break; }
+        if (!ok && m->tag == REQ_PZ_LICHESS && m->gen == PZS_LICHESS_THEME && (m->code == 401 || m->code == 403) && !A.pz_noauth_retry) {
+            A.pz_noauth_retry = 1;  /* token lacks puzzle:read: fall back to anonymous puzzles */
+            toast("Your token can't read puzzles; using unrated puzzles");
+            fetch_puzzle(PZS_LICHESS_THEME);
+            break;
+        }
+        if (!ok) { copy(A.pz_error, sizeof A.pz_error, err); sound_play(SND_ERROR); if (A.state == ST_GAME) toast("%s", err); break; }
         int good = m->tag == REQ_PZ_LICHESS ? load_lichess_puzzle(m->data, A.pz_error, sizeof A.pz_error)
                                             : load_chesscom_puzzle(m->data, m->gen == 2, A.pz_error, sizeof A.pz_error);
+        if (good && m->tag == REQ_PZ_LICHESS && m->gen == PZS_LICHESS_THEME) {
+            g_pz.source = PZS_LICHESS_THEME;
+            copy(g_pz.angle, sizeof g_pz.angle, PZ_THEMES[S.pz_theme].key);
+            snprintf(g_pz.title, sizeof g_pz.title, "Lichess: %s", PZ_THEMES[S.pz_theme].label);
+        } else if (good && m->tag == REQ_PZ_LICHESS) {
+            copy(g_pz.angle, sizeof g_pz.angle, "mix");
+        }
         if (good) start_puzzle_from_saved();
-        else sound_play(SND_ERROR);
+        else { sound_play(SND_ERROR); if (A.state == ST_GAME) toast("%s", A.pz_error); }
+        break;
+    }
+    case REQ_PZ_SOLVE: {
+        if (!ok) {
+            if (m->code == 401 || m->code == 403) toast("Add the puzzle:write scope to your token to record puzzles");
+            else toast("Puzzle result not recorded: %s", err);
+            break;
+        }
+        JNode *j = json_parse(m->data);
+        JNode *rounds = json_get(j, "rounds");
+        JNode *r0 = rounds && rounds->child ? rounds->child : NULL;
+        int diff = (int)json_num(r0, "ratingDiff", 0);
+        JNode *gl = json_get(j, "glicko");
+        int rating = (int)json_num(gl, "rating", 0);
+        if (rating) toast("Puzzle rating %d (%+d)", rating, diff);
+        else toast("Puzzle result recorded on Lichess");
+        json_free(j);
         break;
     }
     case REQ_DECLINE: case REQ_CANCEL:
@@ -1844,6 +2038,7 @@ static void modal_confirm(void)
             copy(g->status, sizeof g->status, "resign");
             copy(g->winner, sizeof g->winner, g->my_color == WHITE ? "black" : "white");
             job_clear();
+            save_training();
             sound_play(SND_END);
         } else game_action(A.game.ply < 2 ? REQ_ABORT : REQ_RESIGN, A.game.ply < 2 ? "abort" : "resign");
         break;
@@ -1892,6 +2087,7 @@ static void top_token(void)
             "1. On a computer, open lichess.org/account/oauth/token\n"
             "2. Create a token with these scopes:\n"
             "     board:play   challenge:read   challenge:write\n"
+            "     (optional, for rated puzzles: puzzle:read puzzle:write)\n"
             "3. Save it as SD:/3ds/lichess3ds/token.txt,\n"
             "    or tap Type token and enter it here.");
     if (A.error[0]) ui_text_fit(26, 186, 0.45f, C_RED, 0, 350, A.error);
@@ -2051,7 +2247,7 @@ static void menu_activate(int i)
     case MI_SEEK: open_setup(SETUP_SEEK); break;
     case MI_FRIEND: open_setup(SETUP_FRIEND); break;
     case MI_AI: open_setup(SETUP_AI); break;
-    case MI_TRAIN: engine_start(); open_setup(SETUP_TRAIN); break;
+    case MI_TRAIN: engine_start(); load_training_save(); open_setup(SETUP_TRAIN); break;
     case MI_PUZZLES: A.pz_error[0] = 0; A.pz_loading = 0; A.menu_sel = MI_PUZZLES; A.state = ST_PUZZLES; break;
     case MI_GAMES: open_mygames(); break;
     case MI_INCOMING: open_incoming(); break;
@@ -2113,6 +2309,8 @@ static void draw_row(float y, const char *label, const char *value, int selected
 /* ======================================================================== */
 
 static void draw_spinner(float cx, float cy, float r);
+static void resume_training(void);
+static int load_training_save(void);
 
 #define SETUP_VISIBLE 7
 
@@ -2120,6 +2318,7 @@ static int setup_rows(int *rows)
 {
     int n = 0;
     if (A.setup_kind == SETUP_TRAIN) {
+        if (g_tsave.ok) rows[n++] = ROW_T_RESUME;
         rows[n++] = ROW_LEVEL; rows[n++] = ROW_COLOR; rows[n++] = ROW_TC;
         rows[n++] = ROW_T_RATING; rows[n++] = ROW_T_EVAL; rows[n++] = ROW_T_HINTS; rows[n++] = ROW_T_BEST;
         rows[n++] = ROW_T_TAKEBACK; rows[n++] = ROW_START; rows[n++] = ROW_BACK;
@@ -2181,6 +2380,7 @@ static void row_activate(int row)
         else start_ai();
         break;
     case ROW_BACK: settings_save(); go_menu(); break;
+    case ROW_T_RESUME: sound_play(SND_CLICK); resume_training(); break;
     default: row_change(row, 1); break;
     }
 }
@@ -2211,6 +2411,7 @@ static void top_setup(void)
             [ROW_T_TAKEBACK] = "Lets you take back moves at any time.",
             [ROW_START] = "Everything runs on your 3DS: no Lichess game\nis played and nothing is sent anywhere.",
             [ROW_BACK] = "Return to the menu (your choices are saved).",
+            [ROW_T_RESUME] = "Pick up your unfinished training game where\nyou left it. Starting a new game replaces it.",
         };
         ui_icon(ICON_TARGET, 36, 62, 22, C_ACCENT2, C_SURFACE);
         ui_textf(58, 50, 0.62f, C_TEXT, 0, "Level %d  |  %s", S.train_level + 1, tc->label);
@@ -2274,6 +2475,10 @@ static void bottom_setup(void)
             draw_row(y, A.setup_kind == SETUP_FRIEND ? "Send challenge" : A.setup_kind == SETUP_SEEK ? "Start seeking" : "Start game",
                      NULL, sel, 3);
             break;
+        case ROW_T_RESUME:
+            snprintf(value, sizeof value, "move %d, level %d", (g_tsave.ply + 1) / 2, g_tsave.level + 1);
+            draw_row(y, "Continue saved game", value, sel, 1);
+            break;
         case ROW_BACK: draw_row(y, "Back", NULL, sel, 1); break;
         }
     }
@@ -2299,7 +2504,7 @@ static void input_setup(u32 kd, u32 kh, const touchPosition *tp)
         if (i < 0 || i >= vis || tp->px < 8 || tp->px >= 312) return;
         A.row_sel = A.setup_scroll + i;
         int r = rows[A.row_sel];
-        if (r == ROW_START || r == ROW_BACK || r == ROW_USER) row_activate(r);
+        if (r == ROW_START || r == ROW_BACK || r == ROW_USER || r == ROW_T_RESUME) row_activate(r);
         else if (tp->px >= 140 && tp->px < 230) row_change(r, -1);
         else if (tp->px >= 230) row_change(r, 1);
     }
@@ -2309,41 +2514,96 @@ static void input_setup(u32 kd, u32 kh, const touchPosition *tp)
 /* Screens: puzzles                                                          */
 /* ======================================================================== */
 
+enum { PR_THEME, PR_DIFF, PR_PLAY, PR_LDAILY, PR_CDAILY, PR_CRANDOM, PR_BACK, PR_COUNT };
+
 static void top_puzzles(void)
 {
     ui_header("Puzzles", A.my_name);
     ui_card(12, 38, 376, 172, C_SURFACE);
     ui_icon(ICON_PUZZLE, 36, 62, 22, C_ACCENT2, C_SURFACE);
-    ui_text(58, 52, 0.58f, C_TEXT, 0, "Daily puzzles");
-    ui_text(26, 84, 0.45f, C_DIM, 0, "Lichess and Chess.com publish a new puzzle every day.\nThey're played here on your 3DS: results aren't sent\nto either site. Hints and the solution are on the\nside panel while you solve.");
-    if (A.pz_loading) { draw_spinner(200, 176, 12); ui_text(222, 176, 0.45f, C_DIM, AL_VCENTER, "Loading..."); }
-    else if (A.pz_error[0]) ui_text_fit(26, 170, 0.45f, C_RED, 0, 350, A.pz_error);
-    ui_hintbar(G_A " Lichess    " G_X " Chess.com    " G_Y " Random    " G_B " Back");
+    static const char *TITLE[PR_COUNT] = {"Lichess puzzles", "Lichess puzzles", "Lichess puzzles", "Lichess daily puzzle",
+                                          "Chess.com daily puzzle", "Random Chess.com puzzle", "Back"};
+    static const char *HELP[PR_COUNT] = {
+        "Endless puzzles from the Lichess database,\nby theme. Pick a theme with " G_DPAD ".",
+        "Difficulty is relative to your Lichess puzzle\nrating (1500 if puzzles aren't rated).",
+        "", "Today's Lichess puzzle, the same for everyone.", "Today's Chess.com puzzle.",
+        "A random puzzle from the Chess.com daily archive.", "Return to the menu.",
+    };
+    ui_text(58, 52, 0.58f, C_TEXT, 0, TITLE[A.pz_sel]);
+    if (A.pz_sel == PR_PLAY)
+        ui_text(26, 84, 0.45f, C_DIM, 0, S.pz_rated ? "Rated: results count toward your Lichess puzzle\nrating (Settings > Rated puzzles)."
+                                                    : "Unrated: results stay on your 3DS. Turn on\nSettings > Rated puzzles to count them.");
+    else ui_text(26, 84, 0.45f, C_DIM, 0, HELP[A.pz_sel]);
+    ui_textf(26, 140, 0.45f, C_TEXT, 0, "%s  |  %s", PZ_THEMES[S.pz_theme % N_PZ_THEMES].label, PZ_DIFF_LABELS[S.pz_diff % 5]);
+    if (A.pz_loading) { draw_spinner(36, 186, 7); ui_text(52, 186, 0.45f, C_DIM, AL_VCENTER, "Loading..."); }
+    else if (A.pz_error[0]) ui_text_fit(26, 180, 0.45f, C_RED, 0, 350, A.pz_error);
+    ui_hintbar(G_DPAD " Change    " G_A " Play    " G_B " Back");
 }
 
 static void bottom_puzzles(void)
 {
-    ui_icon_button(8, 6, 304, 64, ICON_PUZZLE, "Lichess daily puzzle", BTN_PRIMARY, 0);
-    ui_icon_button(8, 76, 304, 64, ICON_PUZZLE, "Chess.com daily puzzle", BTN_NORMAL, 0);
-    ui_icon_button(8, 146, 150, 56, ICON_AGAIN, "Random Chess.com", BTN_NORMAL, 0);
-    ui_icon_button(162, 146, 150, 56, ICON_BACK, "Back", BTN_GHOST, 0);
+    for (int i = 0; i < PR_COUNT; i++) draw_row_bg(4 + i * ROW_H, i == PR_PLAY ? 3 : 0);
+    draw_row_highlight(A.pz_sel, A.pz_sel == PR_PLAY ? 3 : 0);
+    for (int i = 0; i < PR_COUNT; i++) {
+        float y = 4 + i * ROW_H;
+        int sel = i == A.pz_sel;
+        switch (i) {
+        case PR_THEME: draw_row(y, "Theme", PZ_THEMES[S.pz_theme % N_PZ_THEMES].label, sel, 0); break;
+        case PR_DIFF: draw_row(y, "Difficulty", PZ_DIFF_LABELS[S.pz_diff % 5], sel, 0); break;
+        case PR_PLAY: draw_row(y, "Play Lichess puzzles", NULL, sel, 3); break;
+        case PR_LDAILY: draw_row(y, "Lichess daily puzzle", NULL, sel, 1); break;
+        case PR_CDAILY: draw_row(y, "Chess.com daily puzzle", NULL, sel, 1); break;
+        case PR_CRANDOM: draw_row(y, "Random Chess.com puzzle", NULL, sel, 1); break;
+        case PR_BACK: draw_row(y, "Back", NULL, sel, 1); break;
+        }
+    }
 }
 
-static void input_puzzles(u32 kd, const touchPosition *tp)
+static void puzzles_change(int r, int d)
 {
-    int touch = kd & KEY_TOUCH;
+    if (r == PR_THEME) S.pz_theme = (S.pz_theme + d + N_PZ_THEMES) % N_PZ_THEMES;
+    else if (r == PR_DIFF) S.pz_diff = (S.pz_diff + d + 5) % 5;
+    else return;
+    sound_play(SND_CLICK);
+}
+
+static void puzzles_activate(int r)
+{
+    switch (r) {
+    case PR_PLAY: sound_play(SND_CLICK); settings_save(); fetch_puzzle(PZS_LICHESS_THEME); break;
+    case PR_LDAILY: sound_play(SND_CLICK); fetch_puzzle(PZS_LICHESS_DAILY); break;
+    case PR_CDAILY: sound_play(SND_CLICK); fetch_puzzle(PZS_CHESSCOM_DAILY); break;
+    case PR_CRANDOM: sound_play(SND_CLICK); fetch_puzzle(PZS_CHESSCOM_RANDOM); break;
+    case PR_BACK: settings_save(); go_menu(); break;
+    default: puzzles_change(r, 1); break;
+    }
+}
+
+static void input_puzzles(u32 kd, u32 kh, const touchPosition *tp)
+{
     if (A.pz_loading) { if (kd & KEY_B) A.pz_loading = 0; return; }
-    if ((kd & KEY_A) || (touch && ui_hit(tp, 8, 6, 304, 64))) { sound_play(SND_CLICK); fetch_puzzle(0); }
-    else if ((kd & KEY_X) || (touch && ui_hit(tp, 8, 76, 304, 64))) { sound_play(SND_CLICK); fetch_puzzle(1); }
-    else if ((kd & KEY_Y) || (touch && ui_hit(tp, 8, 146, 150, 56))) { sound_play(SND_CLICK); fetch_puzzle(2); }
-    else if ((kd & KEY_B) || (touch && ui_hit(tp, 162, 146, 150, 56))) go_menu();
+    if (repeat_key(kd, kh, KEY_DOWN)) A.pz_sel = (A.pz_sel + 1) % PR_COUNT;
+    if (repeat_key(kd, kh, KEY_UP)) A.pz_sel = (A.pz_sel + PR_COUNT - 1) % PR_COUNT;
+    if (repeat_key(kd, kh, KEY_LEFT)) puzzles_change(A.pz_sel, -1);
+    if (repeat_key(kd, kh, KEY_RIGHT)) puzzles_change(A.pz_sel, 1);
+    if (kd & KEY_A) puzzles_activate(A.pz_sel);
+    if (kd & KEY_B) { settings_save(); go_menu(); return; }
+    if (kd & KEY_TOUCH) {
+        int i = (tp->py - 4) / ROW_H;
+        if (i < 0 || i >= PR_COUNT || tp->px < 8 || tp->px >= 312) return;
+        A.pz_sel = i;
+        if (i == PR_THEME || i == PR_DIFF) {
+            if (tp->px >= 140 && tp->px < 230) puzzles_change(i, -1);
+            else if (tp->px >= 230) puzzles_change(i, 1);
+        } else puzzles_activate(i);
+    }
 }
 
 /* ======================================================================== */
 /* Screens: settings                                                         */
 /* ======================================================================== */
 
-enum { SR_PIECES, SR_BOARD, SR_SOUND, SR_VOLUME, SR_ANIM, SR_HINTS, SR_COORDS, SR_DRAG, SR_AWAKE, SR_TOKEN, SR_ABOUT, SR_BACK, SR_COUNT };
+enum { SR_PIECES, SR_BOARD, SR_SOUND, SR_VOLUME, SR_ANIM, SR_HINTS, SR_COORDS, SR_DRAG, SR_AWAKE, SR_PZRATED, SR_TOKEN, SR_ABOUT, SR_BACK, SR_COUNT };
 #define SET_VISIBLE 7
 
 static void settings_value(int r, char *v, size_t n)
@@ -2360,13 +2620,14 @@ static void settings_value(int r, char *v, size_t n)
     case SR_COORDS: copy(v, n, S.coords ? "On" : "Off"); break;
     case SR_DRAG: copy(v, n, S.drag ? "On" : "Off"); break;
     case SR_AWAKE: copy(v, n, S.keep_awake ? "On" : "Off"); break;
+    case SR_PZRATED: copy(v, n, S.pz_rated ? "On" : "Off"); break;
     case SR_TOKEN: copy(v, n, A.my_name); break;
     default: break;
     }
 }
 
 static const char *SETTINGS_LABELS[] = {"Piece set", "Board", "Sounds", "Volume", "Animation", "Move hints",
-                                        "Coordinates", "Drag pieces", "Keep awake", "Change token", "About", "Back"};
+                                        "Coordinates", "Drag pieces", "Keep awake", "Rated puzzles", "Change token", "About", "Back"};
 
 static void settings_change(int r, int d)
 {
@@ -2386,6 +2647,7 @@ static void settings_change(int r, int d)
     case SR_COORDS: S.coords ^= 1; break;
     case SR_DRAG: S.drag ^= 1; break;
     case SR_AWAKE: S.keep_awake ^= 1; break;
+    case SR_PZRATED: S.pz_rated ^= 1; A.pz_noauth_retry = 0; break;
     default: return;
     }
     sound_play(r == SR_VOLUME || r == SR_SOUND ? SND_MOVE : SND_CLICK);
@@ -2453,6 +2715,7 @@ static void top_settings(void)
             "Sound volume.", "How pieces slide when a move is played.", "Show legal moves for the selected piece.",
             "", "Move by dragging pieces with the stylus.\nTapping a piece, then a square, always works.",
             "Keep running when the lid is closed during\na live game, so the connection stays up.",
+            "Count Lichess puzzles toward your puzzle rating.\nYour token needs the puzzle:read and\npuzzle:write scopes (create a new one if not).",
             "Use a different Lichess account.", "", "Save settings and return to the menu.",
         };
         ui_card(12, 38, 376, 100, C_SURFACE);
@@ -2843,6 +3106,9 @@ static void top_game(void)
         for (int c2 = 0; c2 < 2; c2++) {
             int col = g->flipped ? c2 : c2 ^ 1; /* list the top player first */
             ui_textf(x, y + 26 + c2 * 34, 0.45f, C_TEXT, 0, "%s", who[col]);
+            if (g->accuracy[col] >= 0)
+                ui_textf(x + 178, y + 26 + c2 * 34, 0.45f, col == g->my_color ? C_ACCENT2 : C_TEXT, AL_RIGHT,
+                         "%.1f%%", g->accuracy[col]);
             ui_textf(x, y + 42 + c2 * 34, 0.4f, C_DIM, 0, "%d inaccuracies  %d mistakes  %d blunders",
                      g->review_counts[col][CLS_INACCURACY], g->review_counts[col][CLS_MISTAKE], g->review_counts[col][CLS_BLUNDER]);
         }
@@ -3109,7 +3375,8 @@ static void bottom_game(void)
     ui_icon_button(PX1, PY(1), PW, PH, ICON_FLIP, NULL, BTN_NORMAL, 0);
     if (g->over) {
         int again = g->local || (A.last_action >= 0 && g->my_color >= 0);
-        const char *al = g->local == LOCAL_PUZZLE ? "Retry" : g->local == LOCAL_TRAIN ? "New game" : "Again";
+        const char *al = g->local == LOCAL_PUZZLE ? (g_pz.source == PZS_LICHESS_THEME || g_pz.source == PZS_CHESSCOM_RANDOM ? "Next" : "Retry")
+                       : g->local == LOCAL_TRAIN ? "New game" : "Again";
         ui_icon_button(PX0, PY(2), PW * 2 + 2, PH, ICON_AGAIN, al, again ? BTN_PRIMARY : BTN_DISABLED, 0);
         int can_review = !g->reviewing && !g->reviewed && g->ply > 0;
         ui_icon_button(PX0, PY(3), PW * 2 + 2, PH, ICON_CHART, g->reviewing ? "Reviewing" : g->reviewed ? "Reviewed" : "Review",
@@ -3281,7 +3548,10 @@ static void input_game(u32 kd, u32 kh, u32 ku, const touchPosition *tp)
         case 3: g->flipped ^= 1; sound_play(SND_CLICK); break;
         case 4: case 5:
             if (g->over) {
-                if (g->local == LOCAL_PUZZLE) start_puzzle_from_saved();
+                if (g->local == LOCAL_PUZZLE) {
+                    if (g_pz.source == PZS_LICHESS_THEME || g_pz.source == PZS_CHESSCOM_RANDOM) { fetch_puzzle(g_pz.source); toast("Loading the next puzzle..."); }
+                    else start_puzzle_from_saved();
+                }
                 else if (g->local == LOCAL_TRAIN) start_training();
                 else if (A.last_action >= 0 && g->my_color >= 0) play_again();
             }
@@ -3371,6 +3641,7 @@ static void game_tick(void)
         copy(g->status, sizeof g->status, "outoftime");
         copy(g->winner, sizeof g->winner, g->pos.side == WHITE ? "black" : "white");
         job_clear();
+        save_training();
         sound_play(SND_END);
     }
 
@@ -3451,7 +3722,7 @@ int main(void)
             case ST_INCOMING: input_incoming(kd, &tp); break;
             case ST_SETTINGS: input_settings(kd, kh, &tp); break;
             case ST_GAME: input_game(kd, kh, ku, &tp); break;
-            case ST_PUZZLES: input_puzzles(kd, &tp); break;
+            case ST_PUZZLES: input_puzzles(kd, kh, &tp); break;
             }
         }
         if (A.quit) break;
