@@ -26,6 +26,13 @@ int  net_init(void);
 void net_exit(void);
 void net_set_token(const char *token);
 
+#define NET_TAG_PING (-100) /* internal keep-alive requests; never delivered */
+
+/* Call every frame: while `active`, keeps the API connection warm with a light request
+ * every 25 s of idle time. net_warm_up() opens it right away (e.g. when a game starts). */
+void net_keepalive(int active);
+void net_warm_up(void);
+
 /* Fire-and-forget request; result arrives as MSG_HTTP. body is form-urlencoded (may be NULL). */
 void net_request(int tag, int gen, const char *method, const char *path, const char *body);
 

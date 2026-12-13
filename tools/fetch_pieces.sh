@@ -1,26 +1,41 @@
 #!/bin/sh
-# Downloads a Lichess piece set (SVG) and renders each piece to a 30x30 PNG in gfx/.
-# tex3ds then packs them into one small texture atlas (romfs/gfx/pieces.t3x).
+# Downloads Lichess piece sets (SVG) and renders each piece to a 30x30 PNG.
+# For every set it writes gfx/pieces_<set>.t3s; the Makefile packs each into
+# romfs:/gfx/pieces_<set>.t3x (one small atlas per set, loaded on demand).
 #
-# Usage: tools/fetch_pieces.sh [set]      (default: cburnett)
+# Usage: tools/fetch_pieces.sh [set ...]
+#   default: cburnett merida chessnut fantasy celtic spatial rhosgfx kiwen-suwi
 # Env:   PIECE_SIZE (px, default 30 = one board square), LILA_REF (git ref, default master)
 # Needs: curl, rsvg-convert (Debian/Ubuntu: apt install librsvg2-bin)
 #
-# Check the set's license in https://github.com/lichess-org/lila/blob/master/COPYING.md
-# before distributing builds. cburnett is GPLv2+.
+# Only sets whose licenses allow redistribution in this app are listed by default; see
+# https://github.com/lichess-org/lila/blob/master/COPYING.md before adding others.
 set -eu
 
-SET="${1:-${PIECE_SET:-cburnett}}"
 SIZE="${PIECE_SIZE:-30}"
 REF="${LILA_REF:-master}"
+if [ "$#" -gt 0 ]; then SETS="$*"; else SETS="cburnett merida chessnut fantasy celtic spatial rhosgfx kiwen-suwi"; fi
 
 cd "$(dirname "$0")/.."
 mkdir -p gfx art/pieces
 
-# The SVGs stay in art/pieces/ so tools/render_art.py can use them for the icon, splash and banner.
-for p in wP wN wB wR wQ wK bP bN bB bR bQ bK; do
-    curl -fsSL "https://raw.githubusercontent.com/lichess-org/lila/$REF/public/piece/$SET/$p.svg" -o "art/pieces/$p.svg"
-    rsvg-convert -w "$SIZE" -h "$SIZE" "art/pieces/$p.svg" -o "gfx/$p.png"
+for SET in $SETS; do
+    src="art/pieces_src/$SET"
+    mkdir -p "$src" "gfx/pieces_$SET"
+    ok=1
+    for p in wP wN wB wR wQ wK bP bN bB bR bQ bK; do
+        if ! curl -fsSL "https://raw.githubusercontent.com/lichess-org/lila/$REF/public/piece/$SET/$p.svg" -o "$src/$p.svg"; then
+            echo "warning: $SET/$p.svg not found, skipping set $SET"; ok=0; break
+        fi
+        rsvg-convert -w "$SIZE" -h "$SIZE" "$src/$p.svg" -o "gfx/pieces_$SET/$p.png"
+    done
+    [ "$ok" = 1 ] || { rm -rf "gfx/pieces_$SET"; continue; }
+    {
+        echo "--atlas -f rgba8888 -z auto"
+        for p in wP wN wB wR wQ wK bP bN bB bR bQ bK; do echo "pieces_$SET/$p.png"; done
+    } > "gfx/pieces_$SET.t3s"
+    echo "Rendered piece set '$SET' at ${SIZE}px"
 done
 
-echo "Rendered piece set '$SET' at ${SIZE}px into gfx/"
+# The app artwork (icon, splash, banner) is drawn with cburnett.
+if [ -d art/pieces_src/cburnett ]; then cp art/pieces_src/cburnett/*.svg art/pieces/; fi

@@ -68,10 +68,20 @@ cia: all
 	$(MAKEROM) -f cia -o $(TARGET).cia -target t -elf $(TARGET).elf -rsf cia/app.rsf -icon $(TARGET).smdh \
 		$(if $(wildcard cia/banner.bnr),-banner cia/banner.bnr)
 
-PIECE_PNGS := $(addprefix gfx/,$(addsuffix .png,wP wN wB wR wQ wK bP bN bB bR bQ bK))
+# One texture atlas per piece set (gfx/pieces_<set>.t3s, written by tools/fetch_pieces.sh).
+PIECE_T3S := $(wildcard gfx/pieces_*.t3s)
+PIECE_T3X := $(patsubst gfx/%.t3s,$(ROMFS)/gfx/%.t3x,$(PIECE_T3S))
 
-all: $(BUILD) $(ROMFS)/cacert.pem $(ROMFS)/gfx/pieces.t3x $(ROMFS)/gfx/splash.t3x
+all: $(BUILD) $(ROMFS)/cacert.pem $(PIECE_T3X) $(ROMFS)/gfx/splash.t3x
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+
+$(BUILD):
+	@mkdir -p $@
+
+$(ROMFS)/gfx/pieces_%.t3x: gfx/pieces_%.t3s
+	@mkdir -p $(ROMFS)/gfx
+	@echo pieces_$*.t3x
+	@$(DEVKITPRO)/tools/bin/tex3ds -i $< -o $@
 
 # Splash art (400x240, rendered by tools/render_art.py).
 $(ROMFS)/gfx/splash.t3x: gfx/splash.t3s gfx/splash.png

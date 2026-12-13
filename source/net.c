@@ -87,6 +87,25 @@ static int g_core = -2;
 static LightLock g_qlock;
 static Msg *g_qhead, *g_qtail;
 
+/* Shared between all handles: TLS session cache (lets new connections resume instead of
+ * doing a full handshake + certificate check) and DNS cache. */
+static CURLSH *g_share;
+static LightLock g_share_locks[CURL_LOCK_DATA_LAST];
+static volatile u64 g_last_request;   /* osGetTime() of the last finished worker request */
+static volatile int g_worker_busy;
+
+static void share_lock(CURL *h, curl_lock_data d, curl_lock_access a, void *u)
+{
+    (void)h; (void)a; (void)u;
+    if (d >= 0 && d < CURL_LOCK_DATA_LAST) LightLock_Lock(&g_share_locks[d]);
+}
+
+static void share_unlock(CURL *h, curl_lock_data d, void *u)
+{
+    (void)h; (void)u;
+    if (d >= 0 && d < CURL_LOCK_DATA_LAST) LightLock_Unlock(&g_share_locks[d]);
+}
+
 static void push_msg(int kind, int tag, int gen, long code, char *data, size_t len)
 {
     Msg *m = calloc(1, sizeof *m);
@@ -137,6 +156,12 @@ static void setup_handle(CURL *c, const char *method, const char *path, const ch
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 16384L); /* keep per-connection buffers small */
+    if (g_share) curl_easy_setopt(c, CURLOPT_SHARE, g_share);
+    curl_easy_setopt(c, CURLOPT_DNS_CACHE_TIMEOUT, 3600L);
+    curl_easy_setopt(c, CURLOPT_MAXAGE_CONN, 300L);     /* keep idle connections for reuse */
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPIDLE, 20L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPINTVL, 10L);
     if (!strcmp(method, "POST")) {
         curl_easy_setopt(c, CURLOPT_POST, 1L);
         curl_easy_setopt(c, CURLOPT_COPYPOSTFIELDS, body ? body : "");
@@ -183,7 +208,7 @@ static void worker_main(void *arg)
 
             Buf b = {0};
             long code = 0;
-            applog("http %s %s: start", j->method, j->path);
+            g_worker_busy = 1;
             if (c) {
                 curl_easy_reset(c);
                 struct curl_slist *h = make_headers("Accept: application/json");
@@ -191,8 +216,22 @@ static void worker_main(void *arg)
                 curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_buf);
                 curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
                 curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
+                u64 t0 = osGetTime();
                 CURLcode rc = curl_easy_perform(c);
                 curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+                {
+                    double dns = 0, tcp = 0, tls = 0, total = 0;
+                    long fresh = 0;
+                    curl_easy_getinfo(c, CURLINFO_NAMELOOKUP_TIME, &dns);
+                    curl_easy_getinfo(c, CURLINFO_CONNECT_TIME, &tcp);
+                    curl_easy_getinfo(c, CURLINFO_APPCONNECT_TIME, &tls);
+                    curl_easy_getinfo(c, CURLINFO_TOTAL_TIME, &total);
+                    curl_easy_getinfo(c, CURLINFO_NUM_CONNECTS, &fresh);
+                    applog("http %s %s -> %ld in %llums (%s; dns %d, tcp %d, tls %d, total %d ms)",
+                           j->method, j->path, code, (unsigned long long)(osGetTime() - t0),
+                           fresh ? "new connection" : "reused connection",
+                           (int)(dns * 1000), (int)(tcp * 1000), (int)(tls * 1000), (int)(total * 1000));
+                }
                 if (rc != CURLE_OK) {
                     code = -(long)rc;
                     free(b.p);
@@ -204,8 +243,10 @@ static void worker_main(void *arg)
             } else {
                 code = -1;
             }
-            applog("http %s %s: done, code %ld", j->method, j->path, code);
-            push_msg(MSG_HTTP, j->tag, j->gen, code, b.p, b.len);
+            g_last_request = osGetTime();
+            g_worker_busy = 0;
+            if (j->tag == NET_TAG_PING) free(b.p);
+            else push_msg(MSG_HTTP, j->tag, j->gen, code, b.p, b.len);
             free(j->body);
             free(j);
             if (g_quit) break;
@@ -375,6 +416,24 @@ int net_stream_active(int tag)
     return tag >= 0 && tag < NET_MAX_STREAMS && g_slots[tag] && !g_slots[tag]->done;
 }
 
+void net_keepalive(int active)
+{
+    /* Keeps the request connection warm while a game is on, so a move doesn't pay for a
+     * fresh TCP + TLS handshake (about a second on 3DS hardware). */
+    if (!active || g_worker_busy || g_jhead) return;
+    if (osGetTime() - g_last_request < 25000) return;
+    g_last_request = osGetTime();
+    net_request(NET_TAG_PING, 0, "GET", "/api/account", NULL);
+}
+
+void net_warm_up(void)
+{
+    if (!g_worker_busy && !g_jhead && osGetTime() - g_last_request > 5000) {
+        g_last_request = osGetTime();
+        net_request(NET_TAG_PING, 0, "GET", "/api/account", NULL);
+    }
+}
+
 Msg *net_poll(void)
 {
     reap(0);
@@ -412,6 +471,14 @@ int net_init(void)
 
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return -3;
     applog("curl: %s", curl_version());
+    for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) LightLock_Init(&g_share_locks[i]);
+    g_share = curl_share_init();
+    if (g_share) {
+        curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, share_lock);
+        curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, share_unlock);
+        curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+        curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+    }
 
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -436,6 +503,7 @@ void net_exit(void)
     }
     Msg *m;
     while ((m = net_poll())) msg_free(m);
+    if (g_share) { curl_share_cleanup(g_share); g_share = NULL; }
     curl_global_cleanup();
     psExit();
     sslcExit();

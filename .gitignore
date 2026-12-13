@@ -7,6 +7,8 @@ build/
 romfs/cacert.pem
 romfs/gfx/
 gfx/*.png
+gfx/pieces_*
+art/pieces_src/
 art/pieces/
 icon.png
 cia/banner.png

@@ -5,6 +5,8 @@
 #include <3ds.h>
 #include <citro2d.h>
 
+#include <dirent.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +17,9 @@
 #include "chess.h"
 #include "json.h"
 #include "net.h"
+#include "settings.h"
+#include "sound.h"
+#include "ui.h"
 
 /* Main-thread stack (the .3dsx default is only 32 KB). */
 u32 __stacksize__ = 0x40000;
@@ -25,6 +30,7 @@ u32 __stacksize__ = 0x40000;
 #define MAX_INC    8
 #define MAX_GAMES  32
 #define MAX_KNOWN  64
+#define MAX_SETS   16
 
 /* Stream slots */
 enum { TAG_EVENTS = 0, TAG_GAME = 1, TAG_WAIT = 2 };
@@ -34,10 +40,11 @@ enum {
     REQ_PLAYING, REQ_ACCEPT, REQ_DECLINE, REQ_CANCEL, REQ_SEEK_CORR
 };
 
-typedef enum { ST_TOKEN, ST_LOADING, ST_MENU, ST_SETUP, ST_WAITING, ST_MYGAMES, ST_INCOMING, ST_GAME } State;
+typedef enum { ST_TOKEN, ST_LOADING, ST_MENU, ST_SETUP, ST_WAITING, ST_MYGAMES, ST_INCOMING, ST_SETTINGS, ST_GAME } State;
 enum { SETUP_SEEK, SETUP_FRIEND, SETUP_AI };
 enum { WAIT_SEEK, WAIT_CHALLENGE, WAIT_AI, WAIT_ACCEPT, WAIT_SIMPLE };
 enum { ROW_USER, ROW_LEVEL, ROW_TC, ROW_COLOR, ROW_RATED, ROW_START, ROW_BACK };
+typedef enum { MODAL_NONE, MODAL_LEAVE, MODAL_RESIGN, MODAL_QUIT, MODAL_ACCEPT_IN_GAME } ModalKind;
 
 typedef struct { const char *label; int minutes, inc, days; } TimeCtl;
 
@@ -62,6 +69,22 @@ static const char *RATED_OPTS[] = {"Casual", "Rated"};
 static const char *COLOR_OPTS[] = {"Random", "White", "Black"};
 static const char *COLOR_KEYS[] = {"random", "white", "black"};
 
+typedef struct { const char *name; u32 light, dark; } BoardTheme;
+static const BoardTheme BOARD_THEMES[] = {
+    {"Brown", 0xF0D9B5, 0xB58863}, {"Blue", 0xDEE3E6, 0x8CA2AD}, {"Green", 0xFFFFDD, 0x86A666},
+    {"Purple", 0x9F90B0, 0x7D4A8D}, {"Slate", 0xDDE2E8, 0x6F8296}, {"Walnut", 0xE8C99B, 0x9A6B43},
+    {"Ice", 0xE8F1F6, 0x9AB8CC},
+};
+#define N_THEMES (int)(sizeof BOARD_THEMES / sizeof BOARD_THEMES[0])
+
+typedef struct { const char *set, *author, *license; } SetCredit;
+static const SetCredit SET_CREDITS[] = {
+    {"cburnett", "Colin M.L. Burnett", "GPLv2+"}, {"merida", "Armando H. Marroquin", "GPLv2+"},
+    {"chessnut", "Alexis Luengas", "Apache 2.0"}, {"fantasy", "Maurizio Monge", "MIT"},
+    {"celtic", "Maurizio Monge", "MIT"}, {"spatial", "Maurizio Monge", "MIT"},
+    {"rhosgfx", "RhosGFX", "CC0"}, {"kiwen-suwi", "neverRare", "CC BY 4.0"},
+};
+
 typedef struct {
     char id[16], name[40], tc[32], speed[16], variant[24], your_color[12];
     int rating, rated;
@@ -85,25 +108,35 @@ typedef struct {
     int pending_base;
     int ply;
     char san[MAX_PLY][12];
-    Move last;
-    int has_last;
+    Move hist[MAX_PLY];
+    uint8_t hist_cap[MAX_PLY], hist_check[MAX_PLY];
     long wtime, btime;
     u64 stamp;
     char status[20], winner[8], speed[16];
     int rated, corr, over;
     int wdraw, bdraw;
-    int opp_gone, claim_secs;
+    int opp_gone;
     Move legal[MAX_MOVES];
     int nlegal;
     int sel, cursor, cursor_visible;
     int promo_open, promo_choice;
     Move promo_move;
-    u64 confirm_until;
     u64 reconnect_at;
+
+    /* history browsing: -1 = live, otherwise number of plies shown */
+    int view_ply, vcached;
+    Position vpos;
+    int new_while_browsing;
+
+    /* animation / drag / sound bookkeeping */
+    int shown_ply, suppress_anim, sounded_ply, start_sounded, lowtime_flags;
+    struct { int active, from, to, pc, from2, to2, pc2; u64 t0; int dur; } anim;
+    struct { int active, from, moved, was_selected; float x, y, sx, sy; } drag;
 } Game;
 
 static struct {
     State state, prev_state;
+    ModalKind modal;
     char token[128];
     char my_id[48], my_name[48];
     char toast[200];
@@ -111,8 +144,8 @@ static struct {
     char error[200];
     int menu_sel;
 
-    int setup_kind, row_sel, tc_sel, rated_sel, color_sel, level_sel;
-    char friend_name[40];
+    int setup_kind, row_sel, last_action;
+    int set_sel, set_scroll;
 
     int wait_kind, wait_gen;
     u64 wait_deadline, wait_started;
@@ -127,20 +160,29 @@ static struct {
     int ninc;
 
     GameEntry games[MAX_GAMES];
-    int ngames, games_loading, games_sel;
+    int ngames, games_loading, games_sel, my_turn_count;
+    u64 playing_fetched;
 
     Game game;
     int game_seq;
     int quit;
+    int sleep_blocked;
+    u64 rep_start, rep_last;
 } A;
+
+static C2D_SpriteSheet g_pieces;  /* current piece set; NULL -> fallback discs */
+static C2D_SpriteSheet g_splash;
+static u64 g_splash_until;
+static char g_sets[MAX_SETS][24];
+static int g_nsets;
 
 /* ======================================================================== */
 /* Utilities                                                                 */
 /* ======================================================================== */
 
 static u64 now_ms(void) { return osGetTime(); }
-
 static void copy(char *dst, size_t n, const char *src) { snprintf(dst, n, "%s", src ? src : ""); }
+static u32 hexc(u32 rgb, u8 a) { return C2D_Color32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, a); }
 
 static void toast(const char *fmt, ...)
 {
@@ -148,7 +190,7 @@ static void toast(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(A.toast, sizeof A.toast, fmt, ap);
     va_end(ap);
-    A.toast_until = now_ms() + 4000;
+    A.toast_until = now_ms() + 3500;
 }
 
 static void trim(char *s)
@@ -225,7 +267,7 @@ static int valid_id(const char *s)
     return 1;
 }
 
-static int keyboard(const char *hint, const char *initial, char *out, size_t n, int password)
+static int keyboard(const char *hint, const char *initial, char *out, size_t n)
 {
     static SwkbdState kb; /* static: keep the applet state off the stack */
     static char buf[128];
@@ -233,15 +275,13 @@ static int keyboard(const char *hint, const char *initial, char *out, size_t n, 
     memset(buf, 0, sizeof buf);
     int maxlen = (int)n - 1;
     if (maxlen > (int)sizeof buf - 1) maxlen = (int)sizeof buf - 1;
-    applog("keyboard: init (max %d)", maxlen);
+    applog("keyboard: open");
     swkbdInit(&kb, SWKBD_TYPE_WESTERN, 2, maxlen);
     swkbdSetHintText(&kb, hint);
     if (initial && initial[0]) swkbdSetInitialText(&kb, initial);
     swkbdSetValidation(&kb, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
-    if (password) swkbdSetPasswordMode(&kb, SWKBD_PASSWORD_HIDE_DELAY);
-    applog("keyboard: launching applet");
     SwkbdButton b = swkbdInputText(&kb, buf, sizeof buf);
-    applog("keyboard: returned button %d, result %d, %u chars", (int)b, (int)swkbdGetResult(&kb), (unsigned)strlen(buf));
+    applog("keyboard: button %d, %u chars", (int)b, (unsigned)strlen(buf));
     if (b != SWKBD_BUTTON_CONFIRM) return 0;
     trim(buf);
     if (!buf[0]) return 0;
@@ -282,13 +322,86 @@ static void remember_game(const char *id)
     A.nknown++;
 }
 
+/* Key that fires on press and then repeats while held. */
+static int repeat_key(u32 kd, u32 kh, u32 key)
+{
+    u64 t = now_ms();
+    if (kd & key) { A.rep_start = t; A.rep_last = t; return 1; }
+    if ((kh & key) && t - A.rep_start > 350 && t - A.rep_last > 70) { A.rep_last = t; return 1; }
+    return 0;
+}
+
+/* ======================================================================== */
+/* Piece sets                                                                */
+/* ======================================================================== */
+
+static void discover_piece_sets(void)
+{
+    g_nsets = 0;
+    DIR *d = opendir("romfs:/gfx");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && g_nsets < MAX_SETS) {
+        size_t n = strlen(e->d_name);
+        if (n > 11 && !strncmp(e->d_name, "pieces_", 7) && !strcmp(e->d_name + n - 4, ".t3x")) {
+            size_t len = n - 11;
+            if (len >= sizeof g_sets[0]) continue;
+            memcpy(g_sets[g_nsets], e->d_name + 7, len);
+            g_sets[g_nsets][len] = 0;
+            g_nsets++;
+        }
+    }
+    closedir(d);
+    /* alphabetical, with the Lichess default first */
+    for (int i = 0; i < g_nsets; i++)
+        for (int j = i + 1; j < g_nsets; j++) {
+            int swap = strcmp(g_sets[j], "cburnett") == 0 ||
+                       (strcmp(g_sets[i], "cburnett") && strcmp(g_sets[i], g_sets[j]) > 0);
+            if (swap) { char t[24]; memcpy(t, g_sets[i], 24); memcpy(g_sets[i], g_sets[j], 24); memcpy(g_sets[j], t, 24); }
+        }
+}
+
+static void load_piece_set(const char *name)
+{
+    if (g_pieces) { C2D_SpriteSheetFree(g_pieces); g_pieces = NULL; }
+    char path[64];
+    snprintf(path, sizeof path, "romfs:/gfx/pieces_%s.t3x", name);
+    g_pieces = C2D_SpriteSheetLoad(path);
+    if (!g_pieces && strcmp(name, "cburnett")) {
+        g_pieces = C2D_SpriteSheetLoad("romfs:/gfx/pieces_cburnett.t3x");
+        if (g_pieces) copy(S.piece_set, sizeof S.piece_set, "cburnett");
+    }
+    applog("piece set %s: %s", name, g_pieces ? "ok" : "missing");
+}
+
+static int current_set_index(void)
+{
+    for (int i = 0; i < g_nsets; i++) if (!strcmp(g_sets[i], S.piece_set)) return i;
+    return 0;
+}
+
+static const SetCredit *set_credit(const char *set)
+{
+    for (size_t i = 0; i < sizeof SET_CREDITS / sizeof SET_CREDITS[0]; i++)
+        if (!strcmp(SET_CREDITS[i].set, set)) return &SET_CREDITS[i];
+    return NULL;
+}
+
+static const BoardTheme *theme(void) { return &BOARD_THEMES[S.board_theme % N_THEMES]; }
+
 /* ======================================================================== */
 /* Lichess flows                                                             */
 /* ======================================================================== */
 
+static void open_mygames(void);
+
 static void go_menu(void)
 {
     A.state = ST_MENU;
+    if (A.my_id[0] && now_ms() - A.playing_fetched > 30000) {
+        A.playing_fetched = now_ms();
+        net_request(REQ_PLAYING, 1, "GET", "/api/account/playing?nb=30", NULL); /* gen 1 = badge refresh */
+    }
 }
 
 static void start_events(void)
@@ -336,12 +449,16 @@ static void enter_game(const char *id)
     copy(A.game.id, sizeof A.game.id, id);
     A.game.sel = -1;
     A.game.my_color = -1;
+    A.game.view_ply = -1;
+    A.game.vcached = -1;
     A.game.cursor = SQ(4, 1);
     pos_startpos(&A.game.start);
     A.game.pos = A.game.start;
     A.game_seq++;
+    A.modal = MODAL_NONE;
     remember_game(id);
     game_stream_connect();
+    net_warm_up();
     A.state = ST_GAME;
 }
 
@@ -349,57 +466,78 @@ static void leave_game(void)
 {
     net_stream_stop(TAG_GAME);
     A.game.id[0] = 0;
+    A.modal = MODAL_NONE;
+    A.playing_fetched = 0;
     go_menu();
 }
 
 static void start_seek(void)
 {
-    const TimeCtl *tc = &SEEK_TC[A.tc_sel];
-    const char *rated = A.rated_sel ? "true" : "false";
+    if (S.seek_tc >= N_SEEK_TC) S.seek_tc = 0;
+    const TimeCtl *tc = &SEEK_TC[S.seek_tc];
+    const char *rated = S.rated ? "true" : "false";
     char body[160];
+    A.last_action = SETUP_SEEK;
+    settings_save();
     if (tc->days) {
         snprintf(body, sizeof body, "rated=%s&days=%d&variant=standard", rated, tc->days);
         net_request(REQ_SEEK_CORR, 0, "POST", "/api/board/seek", body);
-        start_waiting(WAIT_SIMPLE, "Posting correspondence seek (%s)...", tc->label);
+        start_waiting(WAIT_SIMPLE, "Posting correspondence seek (%s)", tc->label);
     } else {
         snprintf(body, sizeof body, "rated=%s&time=%d&increment=%d&variant=standard", rated, tc->minutes, tc->inc);
         A.wait_gen = net_stream_start(TAG_WAIT, "POST", "/api/board/seek", body);
-        start_waiting(WAIT_SEEK, "Looking for an opponent\n%s %s", tc->label, RATED_OPTS[A.rated_sel]);
+        start_waiting(WAIT_SEEK, "Looking for an opponent\n%s, %s", tc->label, RATED_OPTS[S.rated]);
     }
 }
 
 static void start_friend_challenge(void)
 {
-    if (!valid_username(A.friend_name)) { toast("Enter a valid Lichess username first"); return; }
-    if (!strcasecmp(A.friend_name, A.my_id)) { toast("You can't challenge yourself"); return; }
-    const TimeCtl *tc = &CHAL_TC[A.tc_sel];
-    const char *rated = A.rated_sel ? "true" : "false";
+    if (!valid_username(S.friend_name)) { toast("Enter a valid Lichess username first"); sound_play(SND_ERROR); return; }
+    if (!strcasecmp(S.friend_name, A.my_id)) { toast("You can't challenge yourself"); sound_play(SND_ERROR); return; }
+    if (S.chal_tc >= N_CHAL_TC) S.chal_tc = 0;
+    const TimeCtl *tc = &CHAL_TC[S.chal_tc];
+    const char *rated = S.rated ? "true" : "false";
     char body[200], path[96];
-    snprintf(path, sizeof path, "/api/challenge/%s", A.friend_name);
+    snprintf(path, sizeof path, "/api/challenge/%s", S.friend_name);
     A.chal_id[0] = 0;
+    A.last_action = SETUP_FRIEND;
+    settings_save();
     if (tc->days) {
-        snprintf(body, sizeof body, "rated=%s&days=%d&color=%s&variant=standard", rated, tc->days, COLOR_KEYS[A.color_sel]);
+        snprintf(body, sizeof body, "rated=%s&days=%d&color=%s&variant=standard", rated, tc->days, COLOR_KEYS[S.color]);
         net_request(REQ_CHALLENGE, 0, "POST", path, body);
-        start_waiting(WAIT_SIMPLE, "Sending challenge to %s...", A.friend_name);
+        start_waiting(WAIT_SIMPLE, "Sending challenge to %s", S.friend_name);
     } else {
         snprintf(body, sizeof body, "rated=%s&clock.limit=%d&clock.increment=%d&color=%s&variant=standard&keepAliveStream=true",
-                 rated, tc->minutes * 60, tc->inc, COLOR_KEYS[A.color_sel]);
+                 rated, tc->minutes * 60, tc->inc, COLOR_KEYS[S.color]);
         A.wait_gen = net_stream_start(TAG_WAIT, "POST", path, body);
-        start_waiting(WAIT_CHALLENGE, "Waiting for %s to accept\n%s %s", A.friend_name, tc->label, RATED_OPTS[A.rated_sel]);
+        start_waiting(WAIT_CHALLENGE, "Waiting for %s to accept\n%s, %s", S.friend_name, tc->label, RATED_OPTS[S.rated]);
     }
 }
 
 static void start_ai(void)
 {
-    const TimeCtl *tc = &CHAL_TC[A.tc_sel];
+    if (S.chal_tc >= N_CHAL_TC) S.chal_tc = 0;
+    const TimeCtl *tc = &CHAL_TC[S.chal_tc];
     char body[200];
+    A.last_action = SETUP_AI;
+    settings_save();
     if (tc->days)
-        snprintf(body, sizeof body, "level=%d&days=%d&color=%s&variant=standard", A.level_sel + 1, tc->days, COLOR_KEYS[A.color_sel]);
+        snprintf(body, sizeof body, "level=%d&days=%d&color=%s&variant=standard", S.ai_level + 1, tc->days, COLOR_KEYS[S.color]);
     else
         snprintf(body, sizeof body, "level=%d&clock.limit=%d&clock.increment=%d&color=%s&variant=standard",
-                 A.level_sel + 1, tc->minutes * 60, tc->inc, COLOR_KEYS[A.color_sel]);
+                 S.ai_level + 1, tc->minutes * 60, tc->inc, COLOR_KEYS[S.color]);
     net_request(REQ_AI, 0, "POST", "/api/challenge/ai", body);
-    start_waiting(WAIT_AI, "Starting a game against Stockfish level %d...", A.level_sel + 1);
+    start_waiting(WAIT_AI, "Starting a game against\nStockfish level %d", S.ai_level + 1);
+}
+
+static void play_again(void)
+{
+    net_stream_stop(TAG_GAME);
+    A.game.id[0] = 0;
+    if (A.last_action == SETUP_SEEK) start_seek();
+    else if (A.last_action == SETUP_FRIEND) start_friend_challenge();
+    else if (A.last_action == SETUP_AI) start_ai();
+    else go_menu();
 }
 
 static void cancel_waiting(void)
@@ -425,7 +563,17 @@ static void remove_incoming(const char *id)
     }
 }
 
-static void accept_incoming(void)
+static int game_is_live(void)
+{
+    return A.game.id[0] && A.game.loaded && !A.game.over && A.game.my_color >= 0;
+}
+
+static void back_from_incoming(void)
+{
+    A.state = (A.prev_state == ST_GAME && A.game.id[0]) ? ST_GAME : ST_MENU;
+}
+
+static void do_accept_incoming(void)
 {
     if (!A.ninc) return;
     Incoming *c = &A.inc[0];
@@ -434,8 +582,15 @@ static void accept_incoming(void)
     net_request(REQ_ACCEPT, 0, "POST", path, NULL);
     copy(A.chal_id, sizeof A.chal_id, c->id);
     if (A.game.id[0]) { net_stream_stop(TAG_GAME); A.game.id[0] = 0; }
-    start_waiting(WAIT_ACCEPT, "Accepting challenge from %s...", c->name);
+    start_waiting(WAIT_ACCEPT, "Accepting challenge from %s", c->name);
     remove_incoming(A.chal_id);
+}
+
+static void accept_incoming(void)
+{
+    if (!A.ninc) return;
+    if (game_is_live()) { A.modal = MODAL_ACCEPT_IN_GAME; return; }
+    do_accept_incoming();
 }
 
 static void decline_incoming(void)
@@ -446,7 +601,7 @@ static void decline_incoming(void)
     net_request(REQ_DECLINE, 0, "POST", path, "reason=generic");
     toast("Declined challenge from %s", A.inc[0].name);
     remove_incoming(A.inc[0].id);
-    if (!A.ninc && A.state == ST_INCOMING) A.state = A.prev_state == ST_GAME && A.game.id[0] ? ST_GAME : ST_MENU;
+    if (!A.ninc && A.state == ST_INCOMING) back_from_incoming();
 }
 
 static void open_incoming(void)
@@ -461,6 +616,7 @@ static void open_mygames(void)
     A.state = ST_MYGAMES;
     A.games_loading = 1;
     A.games_sel = 0;
+    A.playing_fetched = now_ms();
     net_request(REQ_PLAYING, 0, "GET", "/api/account/playing?nb=30", NULL);
 }
 
@@ -471,29 +627,42 @@ static void open_mygames(void)
 static void game_rebuild(void)
 {
     Game *g = &A.game;
+    int prev_ply = g->ply;
     g->pos = g->start;
     g->ply = 0;
-    g->has_last = 0;
-    static char all[sizeof g->server_moves + 8]; /* static: keep it off the small main stack */
+    static char all[sizeof g->server_moves + 8]; /* static: keep it off the main stack */
     snprintf(all, sizeof all, "%s%s%s", g->server_moves, (g->pending[0] && g->server_moves[0]) ? " " : "", g->pending);
     char *save = NULL;
     for (char *tok = strtok_r(all, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
         Move m;
-        if (!parse_uci(&g->pos, tok, &m)) {
+        if (g->ply >= MAX_PLY || !parse_uci(&g->pos, tok, &m)) {
             if (g->pending[0] && !strcmp(tok, g->pending)) g->pending[0] = 0;
             break;
         }
-        if (g->ply < MAX_PLY) move_to_san(&g->pos, m, g->san[g->ply]);
+        int cap = g->pos.sq[m.to] != 0 || (PTYPE(g->pos.sq[m.from]) == PAWN && m.to == g->pos.ep);
+        move_to_san(&g->pos, m, g->san[g->ply]);
         make_move(&g->pos, m);
-        g->last = m;
-        g->has_last = 1;
+        g->hist[g->ply] = m;
+        g->hist_cap[g->ply] = (uint8_t)cap;
+        g->hist_check[g->ply] = (uint8_t)in_check(&g->pos, g->pos.side);
         g->ply++;
     }
     g->nlegal = gen_legal(&g->pos, g->legal);
+    g->vcached = -1;
+    if (g->view_ply >= g->ply) g->view_ply = -1;
+    if (g->view_ply >= 0 && g->ply > prev_ply) g->new_while_browsing = 1;
     if (g->sel >= 0) {
         int pc = g->pos.sq[g->sel];
         if (!pc || (int)PCOLOR(pc) != g->my_color) g->sel = -1;
     }
+
+    /* Sound for a newly played move (not when the game first loads). */
+    if (g->loaded && g->ply > g->sounded_ply && g->ply > 0) {
+        int i = g->ply - 1;
+        sound_play(g->hist_cap[i] ? SND_CAPTURE : SND_MOVE);
+        if (g->hist_check[i]) sound_play(SND_CHECK);
+    }
+    g->sounded_ply = g->ply;
 }
 
 static int game_my_turn(void)
@@ -502,10 +671,30 @@ static int game_my_turn(void)
     return g->loaded && !g->over && g->my_color >= 0 && g->pos.side == g->my_color && !g->pending[0];
 }
 
+static int disp_ply(void)
+{
+    Game *g = &A.game;
+    return (g->view_ply < 0 || g->view_ply >= g->ply) ? g->ply : g->view_ply;
+}
+
+static const Position *view_pos(void)
+{
+    Game *g = &A.game;
+    int d = disp_ply();
+    if (d == g->ply) return &g->pos;
+    if (g->vcached != d) {
+        g->vpos = g->start;
+        for (int i = 0; i < d; i++) make_move(&g->vpos, g->hist[i]);
+        g->vcached = d;
+    }
+    return &g->vpos;
+}
+
 static void game_apply_state(const JNode *st)
 {
     Game *g = &A.game;
     if (!st) return;
+    int was_over = g->over;
     copy(g->server_moves, sizeof g->server_moves, json_str(st, "moves", ""));
     g->server_ply = count_tokens(g->server_moves);
     g->wtime = (long)json_num(st, "wtime", 0);
@@ -517,8 +706,12 @@ static void game_apply_state(const JNode *st)
     g->bdraw = json_bool(st, "bdraw", 0);
     if (g->pending[0] && g->server_ply > g->pending_base) g->pending[0] = 0;
     g->over = strcmp(g->status, "started") && strcmp(g->status, "created");
-    if (g->over) { g->sel = -1; g->promo_open = 0; g->pending[0] = 0; g->opp_gone = 0; }
+    if (g->over) { g->sel = -1; g->promo_open = 0; g->pending[0] = 0; g->opp_gone = 0; g->drag.active = 0; }
     game_rebuild();
+    if (g->over && !was_over && g->loaded) {
+        sound_play(SND_END);
+        if (A.modal == MODAL_RESIGN || A.modal == MODAL_LEAVE) A.modal = MODAL_NONE;
+    }
 }
 
 static void player_label(const JNode *p, char *out, size_t n)
@@ -537,31 +730,33 @@ static void handle_game_line(JNode *j)
 {
     Game *g = &A.game;
     const char *type = json_str(j, "type", "");
-    if (json_has(j, "error")) {
-        toast("Game: %s", json_str(j, "error", "error"));
-        return;
-    }
+    if (json_has(j, "error")) { toast("Game: %s", json_str(j, "error", "error")); return; }
     if (!strcmp(type, "gameFull")) {
+        int first = !g->loaded;
         JNode *w = json_get(j, "white"), *b = json_get(j, "black");
         player_label(w, g->wname, sizeof g->wname);
         player_label(b, g->bname, sizeof g->bname);
         g->my_color = -1;
         if (w && !strcasecmp(json_str(w, "id", ""), A.my_id)) g->my_color = WHITE;
         else if (b && !strcasecmp(json_str(b, "id", ""), A.my_id)) g->my_color = BLACK;
-        g->flipped = (g->my_color == BLACK);
+        if (first) g->flipped = (g->my_color == BLACK);
         const char *fen = json_str(j, "initialFen", "startpos");
         if (!strcmp(fen, "startpos") || !pos_from_fen(&g->start, fen)) pos_startpos(&g->start);
         copy(g->speed, sizeof g->speed, json_str(j, "speed", ""));
         g->corr = !strcmp(g->speed, "correspondence") || !strcmp(g->speed, "unlimited");
         g->rated = json_bool(j, "rated", 0);
-        JNode *v = json_get(j, "variant");
-        const char *vk = json_str(v, "key", "standard");
+        const char *vk = json_str(json_get(j, "variant"), "key", "standard");
         if (strcmp(vk, "standard") && strcmp(vk, "fromPosition")) toast("Variant '%s' is not supported", vk);
-        g->loaded = 1;
         game_apply_state(json_get(j, "state"));
-        if (g->my_color >= 0) {
-            int k = king_square(&g->pos, g->my_color);
-            if (k >= 0) g->cursor = k;
+        if (first) {
+            g->loaded = 1;
+            g->shown_ply = g->ply;
+            g->sounded_ply = g->ply;
+            if (!g->over && g->ply < 2 && !g->start_sounded) { sound_play(SND_START); g->start_sounded = 1; }
+            if (g->my_color >= 0) {
+                int k = king_square(&g->pos, g->my_color);
+                if (k >= 0) g->cursor = k;
+            }
         }
     } else if (!strcmp(type, "gameState")) {
         game_apply_state(j);
@@ -570,11 +765,10 @@ static void handle_game_line(JNode *j)
             toast("%s: %s", json_str(j, "username", "?"), json_str(j, "text", ""));
     } else if (!strcmp(type, "opponentGone")) {
         g->opp_gone = json_bool(j, "gone", 0);
-        g->claim_secs = (int)json_num(j, "claimWinInSeconds", -1);
     }
 }
 
-static void send_move(Move m)
+static void send_move(Move m, int dragged)
 {
     Game *g = &A.game;
     char uci[6], path[96];
@@ -582,6 +776,7 @@ static void send_move(Move m)
     copy(g->pending, sizeof g->pending, uci);
     g->pending_base = g->server_ply;
     g->sel = -1;
+    g->suppress_anim = dragged; /* a dragged piece is already where it belongs */
     game_rebuild();
     snprintf(path, sizeof path, "/api/board/game/%s/move/%s", g->id, uci);
     net_request(REQ_MOVE, A.game_seq, "POST", path, NULL);
@@ -592,6 +787,32 @@ static void game_action(int tag, const char *what)
     char path[96];
     snprintf(path, sizeof path, "/api/board/game/%s/%s", A.game.id, what);
     net_request(tag, A.game_seq, "POST", path, NULL);
+}
+
+static void view_step(int delta)
+{
+    Game *g = &A.game;
+    if (!g->loaded) return;
+    int d = disp_ply() + delta;
+    if (d < 0) d = 0;
+    if (d > g->ply) d = g->ply;
+    if (d == disp_ply()) return;
+    g->view_ply = (d == g->ply) ? -1 : d;
+    if (g->view_ply < 0) g->new_while_browsing = 0;
+    g->sel = -1;
+    g->drag.active = 0;
+    if (delta > 0 && d > 0) sound_play(g->hist_cap[d - 1] ? SND_CAPTURE : SND_MOVE);
+    else sound_play(SND_CLICK);
+}
+
+static void view_live(void)
+{
+    Game *g = &A.game;
+    if (g->view_ply < 0) return;
+    g->view_ply = -1;
+    g->new_while_browsing = 0;
+    g->suppress_anim = 1;
+    sound_play(SND_CLICK);
 }
 
 /* ======================================================================== */
@@ -607,8 +828,7 @@ static void handle_event_line(JNode *j)
         if (!id[0]) return;
         JNode *compat = json_get(g, "compat");
         int board_ok = compat ? json_bool(compat, "board", 1) : 1;
-        JNode *opp = json_get(g, "opponent");
-        const char *oname = json_str(opp, "username", "opponent");
+        const char *oname = json_str(json_get(g, "opponent"), "username", "opponent");
         int is_new = !known_game(id);
         remember_game(id);
 
@@ -622,8 +842,13 @@ static void handle_event_line(JNode *j)
                 return;
             }
         }
-        if (is_new && now_ms() - A.ev_connected_at > 4000 && !(A.state == ST_GAME && !strcmp(A.game.id, id)))
+        if (is_new && now_ms() - A.ev_connected_at > 4000 && !(A.state == ST_GAME && !strcmp(A.game.id, id))) {
             toast("New game vs %s - see My games", oname);
+            sound_play(SND_NOTIFY);
+            A.playing_fetched = 0;
+        }
+    } else if (!strcmp(type, "gameFinish")) {
+        A.playing_fetched = 0;
     } else if (!strcmp(type, "challenge")) {
         JNode *c = json_get(j, "challenge");
         const char *id = json_str(c, "id", "");
@@ -647,12 +872,13 @@ static void handle_event_line(JNode *j)
         else copy(in->tc, sizeof in->tc, "Unlimited");
         const char *col = json_str(c, "color", "random");
         copy(in->your_color, sizeof in->your_color, !strcmp(col, "white") ? "Black" : !strcmp(col, "black") ? "White" : "Random");
-        toast("Challenge from %s! Press X", in->name);
+        toast("Challenge from %s! Press " G_X, in->name);
+        sound_play(SND_NOTIFY);
     } else if (!strcmp(type, "challengeCanceled") || !strcmp(type, "challengeDeclined")) {
         JNode *c = json_get(j, "challenge");
         const char *id = json_str(c, "id", "");
         remove_incoming(id);
-        if (A.state == ST_INCOMING && !A.ninc) A.state = (A.prev_state == ST_GAME && A.game.id[0]) ? ST_GAME : ST_MENU;
+        if (A.state == ST_INCOMING && !A.ninc) back_from_incoming();
         if (A.state == ST_WAITING && A.wait_kind == WAIT_CHALLENGE && !strcmp(id, A.chal_id)) {
             net_stream_stop(TAG_WAIT);
             go_menu();
@@ -669,6 +895,7 @@ static void handle_wait_line(JNode *j)
     if (json_has(j, "error")) {
         JNode *e = json_get(j, "error");
         toast("%s", e->type == J_STR ? e->str : "Request rejected");
+        sound_play(SND_ERROR);
         net_stream_stop(TAG_WAIT);
         go_menu();
         return;
@@ -696,6 +923,7 @@ static void handle_wait_end(const Msg *m)
         http_error(m, err, sizeof err);
         go_menu();
         toast("%s", err);
+        sound_play(SND_ERROR);
     }
 }
 
@@ -719,14 +947,15 @@ static void handle_http(const Msg *m)
         json_free(j);
         if (!A.my_id[0]) { copy(A.error, sizeof A.error, "Unexpected response from /api/account"); break; }
         start_events();
+        A.playing_fetched = 0;
         go_menu();
-        toast("Signed in as %s", A.my_name);
         break;
     }
     case REQ_MOVE:
         if (m->gen != A.game_seq) break;
         if (!ok) {
             toast("Move rejected: %s", err);
+            sound_play(SND_ERROR);
             A.game.pending[0] = 0;
             game_rebuild();
         }
@@ -743,19 +972,19 @@ static void handle_http(const Msg *m)
             json_free(j);
             if (valid_id(id)) enter_game(id);
             else { go_menu(); toast("Unexpected response from Lichess"); }
-        } else { go_menu(); toast("%s", err); }
+        } else { go_menu(); toast("%s", err); sound_play(SND_ERROR); }
         break;
     case REQ_CHALLENGE:
         if (A.state != ST_WAITING) break;
         go_menu();
-        if (ok) toast("Challenge sent to %s. It stays open until they answer.", A.friend_name);
-        else toast("%s", err);
+        if (ok) toast("Challenge sent to %s. It stays open until they answer.", S.friend_name);
+        else { toast("%s", err); sound_play(SND_ERROR); }
         break;
     case REQ_SEEK_CORR:
         if (A.state != ST_WAITING) break;
         go_menu();
         if (ok) toast("Seek posted. The game will appear in My games.");
-        else toast("%s", err);
+        else { toast("%s", err); sound_play(SND_ERROR); }
         break;
     case REQ_ACCEPT:
         if (A.state != ST_WAITING || A.wait_kind != WAIT_ACCEPT) break;
@@ -766,28 +995,34 @@ static void handle_http(const Msg *m)
         if (!ok && m->code != 404) toast("%s", err);
         break;
     case REQ_PLAYING: {
-        if (A.state != ST_MYGAMES) break;
-        A.games_loading = 0;
-        A.ngames = 0;
-        if (!ok) { toast("%s", err); break; }
+        int badge_only = (m->gen == 1);
+        if (!badge_only && A.state != ST_MYGAMES) break;
+        if (!ok) { A.games_loading = 0; if (!badge_only) toast("%s", err); break; }
         JNode *j = json_parse(m->data);
         JNode *arr = json_get(j, "nowPlaying");
-        for (JNode *e = arr ? arr->child : NULL; e && A.ngames < MAX_GAMES; e = e->next) {
-            GameEntry *ge = &A.games[A.ngames];
+        int count = 0, turn = 0;
+        for (JNode *e = arr ? arr->child : NULL; e && count < MAX_GAMES; e = e->next) {
             const char *id = json_str(e, "gameId", "");
             if (!valid_id(id)) continue;
-            copy(ge->id, sizeof ge->id, id);
-            JNode *opp = json_get(e, "opponent");
-            int r = (int)json_num(opp, "rating", 0);
-            if (r) snprintf(ge->opp, sizeof ge->opp, "%s (%d)", json_str(opp, "username", "?"), r);
-            else copy(ge->opp, sizeof ge->opp, json_str(opp, "username", "?"));
-            ge->my_turn = json_bool(e, "isMyTurn", 0);
-            snprintf(ge->info, sizeof ge->info, "%s, %s, you play %s", json_str(e, "speed", ""),
-                     json_bool(e, "rated", 0) ? "rated" : "casual", json_str(e, "color", ""));
+            int mine = json_bool(e, "isMyTurn", 0);
+            turn += mine;
             remember_game(id);
-            A.ngames++;
+            if (!badge_only) {
+                GameEntry *ge = &A.games[count];
+                copy(ge->id, sizeof ge->id, id);
+                JNode *opp = json_get(e, "opponent");
+                int r = (int)json_num(opp, "rating", 0);
+                if (r) snprintf(ge->opp, sizeof ge->opp, "%s (%d)", json_str(opp, "username", "?"), r);
+                else copy(ge->opp, sizeof ge->opp, json_str(opp, "username", "?"));
+                ge->my_turn = mine;
+                snprintf(ge->info, sizeof ge->info, "%s, %s, you play %s", json_str(e, "speed", ""),
+                         json_bool(e, "rated", 0) ? "rated" : "casual", json_str(e, "color", ""));
+            }
+            count++;
         }
         json_free(j);
+        A.my_turn_count = turn;
+        if (!badge_only) { A.ngames = count; A.games_loading = 0; if (A.games_sel >= count) A.games_sel = 0; }
         break;
     }
     }
@@ -839,196 +1074,237 @@ static void process_net(void)
 }
 
 /* ======================================================================== */
-/* Drawing helpers                                                           */
+/* Shared drawing                                                            */
 /* ======================================================================== */
 
-#define RGBA(r, g, b, a) C2D_Color32(r, g, b, a)
-#define C_BG      RGBA(0x16, 0x15, 0x12, 0xFF)
-#define C_PANEL   RGBA(0x2B, 0x29, 0x26, 0xFF)
-#define C_PANEL2  RGBA(0x3A, 0x37, 0x33, 0xFF)
-#define C_TEXT    RGBA(0xE6, 0xE6, 0xE6, 0xFF)
-#define C_DIM     RGBA(0x9A, 0x9A, 0x9A, 0xFF)
-#define C_ACCENT  RGBA(0x62, 0x99, 0x24, 0xFF)
-#define C_BLUE    RGBA(0x3B, 0x7B, 0xC8, 0xFF)
-#define C_RED     RGBA(0xC3, 0x40, 0x40, 0xFF)
-#define C_LIGHT   RGBA(0xF0, 0xD9, 0xB5, 0xFF)
-#define C_DARK    RGBA(0xB5, 0x88, 0x63, 0xFF)
-#define C_LASTMV  RGBA(0xCD, 0xD2, 0x6A, 0x99)
-#define C_SELECT  RGBA(0x14, 0x55, 0x1E, 0x88)
-#define C_DOT     RGBA(0x14, 0x55, 0x1E, 0xAA)
-#define C_CHECK   RGBA(0xE0, 0x30, 0x30, 0xB0)
-#define C_SHADE   RGBA(0x00, 0x00, 0x00, 0xA0)
-
-enum { AL_LEFT = 0, AL_CENTER = 1, AL_RIGHT = 2, AL_VCENTER = 4 };
-
-static C2D_TextBuf g_tb;
-static C2D_SpriteSheet g_splash; /* romfs:/gfx/splash.t3x; NULL -> plain background */
-static u64 g_splash_until;
-
-static float text(float x, float y, float s, u32 col, int align, const char *str)
-{
-    if (!str || !str[0]) return 0;
-    C2D_Text t;
-    C2D_TextParse(&t, g_tb, str);
-    C2D_TextOptimize(&t);
-    float w = 0, h = 0;
-    C2D_TextGetDimensions(&t, s, s, &w, &h);
-    if (align & AL_CENTER) x -= w / 2;
-    else if (align & AL_RIGHT) x -= w;
-    if (align & AL_VCENTER) y -= h / 2;
-    C2D_DrawText(&t, C2D_WithColor, x, y, 0.5f, s, s, col);
-    return w;
-}
-
-static float textf(float x, float y, float s, u32 col, int align, const char *fmt, ...)
-{
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    return text(x, y, s, col, align, buf);
-}
-
-static void rect(float x, float y, float w, float h, u32 c) { C2D_DrawRectSolid(x, y, 0.5f, w, h, c); }
-
-static void outline(float x, float y, float w, float h, float t, u32 c)
-{
-    rect(x, y, w, t, c);
-    rect(x, y + h - t, w, t, c);
-    rect(x, y, t, h, c);
-    rect(x + w - t, y, t, h, c);
-}
-
-static void button(float x, float y, float w, float h, const char *label, u32 bg, int highlighted)
-{
-    rect(x + 1, y + 1, w - 2, h - 2, bg);
-    if (highlighted) outline(x + 1, y + 1, w - 2, h - 2, 2, C_TEXT);
-    text(x + w / 2, y + h / 2, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, label);
-}
-
-static int hit(const touchPosition *t, float x, float y, float w, float h)
-{
-    return t->px >= x && t->px < x + w && t->py >= y && t->py < y + h;
-}
-
-static void draw_toast(void)
+static void draw_toast(float y)
 {
     if (!A.toast[0] || now_ms() > A.toast_until) return;
-    rect(0, 212, 400, 28, RGBA(0, 0, 0, 0xD0));
-    text(200, 226, 0.45f, C_TEXT, AL_CENTER | AL_VCENTER, A.toast);
+    float w = ui_text_width(0.45f, A.toast) + 24;
+    if (w > 390) w = 390;
+    ui_rrect(200 - w / 2 + 1, y + 2, w, 24, 12, C_SHADOW);
+    ui_rrect(200 - w / 2, y, w, 24, 12, C_SURFACE3);
+    ui_text_fit(200, y + 12, 0.45f, C_TEXT, AL_CENTER | AL_VCENTER, w - 16, A.toast);
 }
 
-static void draw_header(const char *title)
+static void draw_piece(float cx, float cy, int pc, float scale)
 {
-    rect(0, 0, 400, 28, C_PANEL);
-    text(10, 14, 0.55f, C_TEXT, AL_VCENTER, title);
-    if (A.my_name[0]) text(390, 14, 0.45f, C_DIM, AL_RIGHT | AL_VCENTER, A.my_name);
-    if (A.ninc) {
-        rect(0, 28, 400, 18, C_BLUE);
-        textf(200, 37, 0.42f, C_TEXT, AL_CENTER | AL_VCENTER, "%d incoming challenge%s - press X", A.ninc, A.ninc > 1 ? "s" : "");
+    if (g_pieces) {
+        C2D_Image img = C2D_SpriteSheetGetImage(g_pieces, PCOLOR(pc) * 6 + PTYPE(pc) - 1);
+        float half = 15.0f * scale;
+        C2D_DrawImageAt(img, cx - half, cy - half, 0.5f, NULL, scale, scale);
+        return;
+    }
+    static const char *letters[] = {"", "", "N", "B", "R", "Q", "K"};
+    int white = PCOLOR(pc) == WHITE;
+    u32 fill = white ? RGBA(0xFA, 0xFA, 0xFA, 0xFF) : RGBA(0x24, 0x24, 0x24, 0xFF);
+    u32 edge = white ? RGBA(0x30, 0x30, 0x30, 0xFF) : RGBA(0xDD, 0xDD, 0xDD, 0xFF);
+    float r = (PTYPE(pc) == PAWN ? 8.0f : 13.0f) * scale;
+    C2D_DrawCircleSolid(cx, cy, 0.5f, r, edge);
+    C2D_DrawCircleSolid(cx, cy, 0.5f, r - 1.5f * scale, fill);
+    if (PTYPE(pc) != PAWN) ui_text(cx, cy + 1, 0.55f * scale, edge, AL_CENTER | AL_VCENTER, letters[PTYPE(pc)]);
+}
+
+static void sq_xy(int sq, int flipped, float x0, float y0, float s, float *x, float *y)
+{
+    int f = FILE_OF(sq), r = RANK_OF(sq);
+    *x = x0 + (flipped ? 7 - f : f) * s;
+    *y = y0 + (flipped ? r : 7 - r) * s;
+}
+
+static void draw_board_squares(float x0, float y0, float s, int flipped, int coords)
+{
+    const BoardTheme *t = theme();
+    u32 light = hexc(t->light, 0xFF), dark = hexc(t->dark, 0xFF);
+    for (int sq = 0; sq < 64; sq++) {
+        float x, y;
+        sq_xy(sq, flipped, x0, y0, s, &x, &y);
+        ui_rect(x, y, s, s, ((FILE_OF(sq) + RANK_OF(sq)) & 1) ? light : dark);
+    }
+    if (!coords) return;
+    float ts = 0.3f * s / 30;
+    for (int i = 0; i < 8; i++) {
+        /* labels take the opposite colour of the square they sit on, like on lichess */
+        int bf = flipped ? 7 - i : i, br = flipped ? 7 : 0;      /* bottom row, screen column i */
+        int lf = flipped ? 7 : 0, lr = flipped ? i : 7 - i;      /* left column, screen row i */
+        char fl[2] = {(char)('a' + bf), 0};
+        char rk[2] = {(char)('1' + lr), 0};
+        ui_text(x0 + i * s + s - 2, y0 + 8 * s - 1, ts, ((bf + br) & 1) ? dark : light, AL_RIGHT, fl);
+        ui_text(x0 + 2, y0 + i * s + 1, ts, ((lf + lr) & 1) ? dark : light, 0, rk);
+    }
+}
+
+static void draw_position(const Position *p, float x0, float y0, float s, int flipped, int skip1, int skip2)
+{
+    for (int sq = 0; sq < 64; sq++) {
+        if (!p->sq[sq] || sq == skip1 || sq == skip2) continue;
+        float x, y;
+        sq_xy(sq, flipped, x0, y0, s, &x, &y);
+        draw_piece(x + s / 2, y + s / 2, p->sq[sq], s / 30.0f);
     }
 }
 
 /* ======================================================================== */
-/* Screens: token / loading                                                  */
+/* Modal dialogs                                                             */
 /* ======================================================================== */
 
-static void top_token(void)
+static void modal_text(const char **title, const char **body, const char **confirm)
 {
-    draw_header("Lichess for 3DS - setup");
-    text(12, 48, 0.5f, C_TEXT, 0,
-         "This app needs a Lichess personal API token.\n\n"
-         "1. On a computer, sign in to lichess.org and open:\n"
-         "   lichess.org/account/oauth/token\n"
-         "2. Create a token with these scopes:\n"
-         "   board:play, challenge:read, challenge:write\n"
-         "3. Either save it as SD:/3ds/lichess3ds/token.txt\n"
-         "   or tap 'Type token' below.");
-    if (A.error[0]) text(12, 196, 0.45f, C_RED, 0, A.error);
+    switch (A.modal) {
+    case MODAL_LEAVE:
+        *title = "Leave this game?";
+        *body = "The game keeps running on Lichess and\nyour clock keeps ticking. You can come\nback any time from My games.";
+        *confirm = "Leave " G_X;
+        break;
+    case MODAL_RESIGN:
+        *title = A.game.ply < 2 ? "Abort this game?" : "Resign this game?";
+        *body = A.game.ply < 2 ? "Nobody wins or loses rating." : "Your opponent wins the game.";
+        *confirm = A.game.ply < 2 ? "Abort " G_X : "Resign " G_X;
+        break;
+    case MODAL_QUIT:
+        *title = "Quit Lichess 3DS?";
+        *body = game_is_live() ? "Your game keeps running on Lichess\nand your clock keeps ticking." : "See you next time!";
+        *confirm = "Quit " G_X;
+        break;
+    case MODAL_ACCEPT_IN_GAME:
+        *title = "Accept and leave your game?";
+        *body = "You're still playing. Your current game\nkeeps running on Lichess while you\nplay the new one.";
+        *confirm = "Accept " G_X;
+        break;
+    default:
+        *title = *body = *confirm = "";
+    }
 }
 
-static void bottom_token(void)
+static void draw_modal_bottom(void)
 {
-    button(20, 20, 280, 56, "Type token", C_ACCENT, 0);
-    button(20, 90, 280, 56, "Reload token.txt", C_PANEL2, 0);
-    button(20, 160, 280, 56, "Exit", C_PANEL2, 0);
+    const char *title, *body, *confirm;
+    modal_text(&title, &body, &confirm);
+    ui_rect(0, 0, 320, 240, C_SHADE);
+    ui_card(16, 34, 288, 172, C_SURFACE2);
+    ui_text(160, 58, 0.6f, C_TEXT, AL_CENTER | AL_VCENTER, title);
+    ui_text(160, 100, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, body);
+    ui_button(28, 148, 128, 44, "Cancel " G_B, BTN_NORMAL, 0);
+    ui_button(166, 148, 128, 44, confirm, A.modal == MODAL_ACCEPT_IN_GAME ? BTN_PRIMARY : BTN_DANGER, 0);
 }
 
-static void input_token(u32 kd, const touchPosition *tp)
+static void modal_confirm(void)
+{
+    ModalKind k = A.modal;
+    A.modal = MODAL_NONE;
+    switch (k) {
+    case MODAL_LEAVE: leave_game(); break;
+    case MODAL_RESIGN: game_action(A.game.ply < 2 ? REQ_ABORT : REQ_RESIGN, A.game.ply < 2 ? "abort" : "resign"); break;
+    case MODAL_QUIT: A.quit = 1; break;
+    case MODAL_ACCEPT_IN_GAME: do_accept_incoming(); break;
+    default: break;
+    }
+}
+
+static void input_modal(u32 kd, const touchPosition *tp)
 {
     int touch = kd & KEY_TOUCH;
-    if ((touch && hit(tp, 20, 20, 280, 56)) || (kd & KEY_A)) {
-        char t[128];
-        if (keyboard("Lichess API token (lip_...)", NULL, t, sizeof t, 0)) {
-            copy(A.token, sizeof A.token, t);
-            int saved = save_token(t);
-            applog("token entered (%u chars), saved: %d", (unsigned)strlen(t), saved);
-            if (!saved) toast("Couldn't save token to SD card");
-            start_loading();
-        }
-    } else if ((touch && hit(tp, 20, 90, 280, 56)) || (kd & KEY_Y)) {
-        if (load_token()) start_loading();
-        else copy(A.error, sizeof A.error, "No token found at SD:/3ds/lichess3ds/token.txt");
-    } else if ((touch && hit(tp, 20, 160, 280, 56)) || (kd & KEY_START)) {
-        A.quit = 1;
-    }
+    if ((kd & KEY_B) || (touch && ui_hit(tp, 28, 148, 128, 44))) { A.modal = MODAL_NONE; sound_play(SND_CLICK); }
+    else if ((kd & KEY_X) || (touch && ui_hit(tp, 166, 148, 128, 44))) modal_confirm();
 }
+
+/* ======================================================================== */
+/* Screens: splash / token / loading                                         */
+/* ======================================================================== */
 
 static void draw_splash_image(void)
 {
     if (g_splash) C2D_DrawImageAt(C2D_SpriteSheetGetImage(g_splash, 0), 0, 0, 0.5f, NULL, 1.0f, 1.0f);
 }
 
-static void top_splash(void)
+static void top_splash(const char *status)
 {
     draw_splash_image();
-    text(388, 180, 0.9f, C_TEXT, AL_RIGHT, "Lichess 3DS");
-    text(388, 212, 0.45f, C_DIM, AL_RIGHT, "Unofficial client for lichess.org");
+    ui_text(388, 176, 0.9f, C_TEXT, AL_RIGHT, "Lichess 3DS");
+    ui_text(388, 210, 0.45f, C_DIM, AL_RIGHT, status);
 }
 
-static void bottom_splash(void)
+static void bottom_pattern(void)
 {
-    /* Quiet checkerboard with a hint to skip */
     for (int r = 0; r < 8; r++)
         for (int f = 0; f < 11; f++)
-            rect(f * 30 - 5, r * 30, 30, 30, ((r + f) & 1) ? RGBA(0x26, 0x24, 0x21, 0xFF) : RGBA(0x1F, 0x1D, 0x1A, 0xFF));
-    text(160, 120, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "Tap or press any button");
+            ui_rect(f * 30 - 5, r * 30, 30, 30, ((r + f) & 1) ? RGBA(0x24, 0x22, 0x1F, 0xFF) : RGBA(0x1C, 0x1A, 0x18, 0xFF));
+}
+
+static void top_token(void)
+{
+    ui_header("Welcome", NULL);
+    ui_card(12, 38, 376, 172, C_SURFACE);
+    ui_text(26, 50, 0.55f, C_TEXT, 0, "Connect your Lichess account");
+    ui_text(26, 76, 0.45f, C_DIM, 0,
+            "1. On a computer, open lichess.org/account/oauth/token\n"
+            "2. Create a token with these scopes:\n"
+            "     board:play   challenge:read   challenge:write\n"
+            "3. Save it as SD:/3ds/lichess3ds/token.txt,\n"
+            "    or tap Type token and enter it here.");
+    if (A.error[0]) ui_text_fit(26, 186, 0.45f, C_RED, 0, 350, A.error);
+    ui_hintbar(G_A " Type token    " G_Y " Reload file    START Quit");
+}
+
+static void bottom_token(void)
+{
+    bottom_pattern();
+    ui_button(24, 30, 272, 54, "Type token", BTN_PRIMARY, 0);
+    ui_button(24, 96, 272, 46, "Reload token.txt", BTN_NORMAL, 0);
+    ui_button(24, 154, 272, 46, "Quit", BTN_GHOST, 0);
+}
+
+static void input_token(u32 kd, const touchPosition *tp)
+{
+    int touch = kd & KEY_TOUCH;
+    if ((touch && ui_hit(tp, 24, 30, 272, 54)) || (kd & KEY_A)) {
+        char t[128];
+        if (keyboard("Lichess API token (lip_...)", NULL, t, sizeof t)) {
+            copy(A.token, sizeof A.token, t);
+            if (!save_token(t)) toast("Couldn't save token to SD card");
+            start_loading();
+        }
+    } else if ((touch && ui_hit(tp, 24, 96, 272, 46)) || (kd & KEY_Y)) {
+        if (load_token()) start_loading();
+        else copy(A.error, sizeof A.error, "No token found at SD:/3ds/lichess3ds/token.txt");
+    } else if ((touch && ui_hit(tp, 24, 154, 272, 46)) || (kd & KEY_START)) {
+        A.quit = 1;
+    }
 }
 
 static void top_loading(void)
 {
-    if (g_splash && !A.error[0]) {
-        draw_splash_image();
+    if (!A.error[0]) {
+        char st[64];
         int dots = (int)(now_ms() / 400) % 4;
-        text(388, 180, 0.9f, C_TEXT, AL_RIGHT, "Lichess 3DS");
-        textf(388, 212, 0.45f, C_DIM, AL_RIGHT, "Connecting to lichess.org%.*s", dots, "...");
+        snprintf(st, sizeof st, "Connecting to lichess.org%.*s", dots, "...");
+        if (g_splash) { top_splash(st); return; }
+        ui_header("Lichess 3DS", NULL);
+        ui_text(200, 120, 0.6f, C_TEXT, AL_CENTER | AL_VCENTER, st);
         return;
     }
-    draw_header("Lichess for 3DS");
-    if (A.error[0]) {
-        text(200, 100, 0.55f, C_RED, AL_CENTER | AL_VCENTER, "Couldn't connect");
-        text(200, 130, 0.45f, C_TEXT, AL_CENTER | AL_VCENTER, A.error);
-        text(200, 170, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "Check Wi-Fi, then press A to retry.");
-    } else {
-        int dots = (int)(now_ms() / 400) % 4;
-        textf(200, 120, 0.6f, C_TEXT, AL_CENTER | AL_VCENTER, "Connecting to lichess.org%.*s", dots, "...");
-    }
+    ui_header("Lichess 3DS", NULL);
+    ui_card(20, 60, 360, 120, C_SURFACE);
+    ui_text(200, 84, 0.6f, C_RED, AL_CENTER | AL_VCENTER, "Couldn't connect");
+    ui_text_fit(200, 118, 0.45f, C_TEXT, AL_CENTER | AL_VCENTER, 340, A.error);
+    ui_text(200, 152, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "Check your Wi-Fi connection, then retry.");
+    ui_hintbar(G_A " Retry    START Quit");
 }
 
 static void bottom_loading(void)
 {
+    bottom_pattern();
     if (!A.error[0]) return;
-    button(20, 40, 280, 60, "Retry", C_ACCENT, 0);
-    button(20, 130, 280, 60, "Change token", C_PANEL2, 0);
+    ui_button(24, 50, 272, 54, "Retry", BTN_PRIMARY, 0);
+    ui_button(24, 120, 272, 46, "Change token", BTN_NORMAL, 0);
 }
 
 static void input_loading(u32 kd, const touchPosition *tp)
 {
     if (!A.error[0]) return;
     int touch = kd & KEY_TOUCH;
-    if ((kd & KEY_A) || (touch && hit(tp, 20, 40, 280, 60))) start_loading();
-    else if (touch && hit(tp, 20, 130, 280, 60)) { A.error[0] = 0; A.state = ST_TOKEN; }
+    if ((kd & KEY_A) || (touch && ui_hit(tp, 24, 50, 272, 54))) start_loading();
+    else if (touch && ui_hit(tp, 24, 120, 272, 46)) { A.error[0] = 0; A.state = ST_TOKEN; }
     else if (kd & KEY_START) A.quit = 1;
 }
 
@@ -1036,41 +1312,55 @@ static void input_loading(u32 kd, const touchPosition *tp)
 /* Screens: main menu                                                        */
 /* ======================================================================== */
 
-enum { MI_SEEK, MI_FRIEND, MI_AI, MI_GAMES, MI_INCOMING, MI_TOKEN, MI_EXIT, MI_COUNT };
-#define ROW_H 34
+enum { MI_SEEK, MI_FRIEND, MI_AI, MI_GAMES, MI_INCOMING, MI_SETTINGS, MI_EXIT, MI_COUNT };
+#define ROW_H 33
 
-static void menu_label(int i, char *buf, size_t n)
-{
-    static const char *labels[] = {"Play online (seek)", "Challenge a friend", "Play Stockfish", "My games",
-                                   "", "Change token", "Exit"};
-    if (i == MI_INCOMING) snprintf(buf, n, "Incoming challenges (%d)", A.ninc);
-    else copy(buf, n, labels[i]);
-}
+static const char *MENU_LABELS[] = {"Play online", "Challenge a friend", "Play Stockfish", "My games",
+                                    "Incoming challenges", "Settings", "Quit"};
+static const char *MENU_HELP[] = {
+    "Find an opponent in the Lichess lobby.\nRapid, classical and correspondence\n(Lichess limits apps like this to those speeds).",
+    "Send a challenge to a Lichess user.\nBlitz is allowed for direct challenges.",
+    "Play the Lichess Stockfish AI,\nfrom gentle level 1 to full-strength level 8.",
+    "Resume your ongoing games,\nincluding correspondence games.",
+    "Accept or decline challenges sent to you.",
+    "Piece sets, board colours, sounds,\nanimations and your account.",
+    "Return to the Home Menu.",
+};
 
 static void top_menu(void)
 {
-    draw_header("Lichess for 3DS");
-    static const char *help[] = {
-        "Find a rapid, classical or correspondence opponent\nin the Lichess lobby.\n\n(Lichess limits third-party clients to these speeds.)",
-        "Send a challenge to a Lichess user.\nBlitz is allowed for direct challenges.",
-        "Play the Lichess Stockfish AI, levels 1-8.",
-        "Resume your ongoing games, including\ncorrespondence games.",
-        "Accept or decline challenges sent to you.",
-        "Enter a different Lichess API token.",
-        "Quit to the Homebrew Launcher.",
-    };
-    text(14, 70, 0.5f, C_TEXT, 0, help[A.menu_sel]);
-    text(14, 186, 0.42f, C_DIM, 0, "D-pad/touch: select   A: open   START: exit");
+    ui_header("Lichess 3DS", A.my_name);
+    ui_card(12, 38, 376, 66, C_SURFACE);
+    ui_textf(26, 48, 0.62f, C_TEXT, 0, "Hi, %s", A.my_name[0] ? A.my_name : "player");
+    if (A.my_turn_count)
+        ui_textf(26, 76, 0.45f, C_ACCENT2, 0, "%d game%s waiting for your move", A.my_turn_count, A.my_turn_count > 1 ? "s are" : " is");
+    else
+        ui_text(26, 76, 0.45f, C_DIM, 0, "Ready for a game?");
+    if (A.ninc) ui_chip(300, 78, "Challenge!", C_BLUE, C_TEXT);
+
+    ui_card(12, 112, 376, 98, C_SURFACE);
+    ui_text(26, 122, 0.52f, C_TEXT, 0, MENU_LABELS[A.menu_sel]);
+    ui_text(26, 146, 0.45f, C_DIM, 0, MENU_HELP[A.menu_sel]);
+    ui_hintbar(G_DPAD " Select    " G_A " Open    " G_X " Challenges    START Quit");
 }
 
 static void bottom_menu(void)
 {
-    char buf[64];
     for (int i = 0; i < MI_COUNT; i++) {
-        menu_label(i, buf, sizeof buf);
-        u32 bg = (i == A.menu_sel) ? C_ACCENT : C_PANEL;
-        if (i == MI_INCOMING && A.ninc && i != A.menu_sel) bg = C_BLUE;
-        button(10, 1 + i * ROW_H, 300, ROW_H, buf, bg, 0);
+        float y = 4 + i * ROW_H;
+        int sel = (i == A.menu_sel);
+        ui_rrect(9, y + 2, 302, ROW_H - 4, 7, C_SHADOW);
+        ui_rrect(8, y, 302, ROW_H - 4, 7, sel ? C_SURFACE3 : C_SURFACE);
+        if (sel) ui_rrect(8, y, 5, ROW_H - 4, 2, C_ACCENT);
+        ui_text(24, y + (ROW_H - 4) / 2, 0.5f, i == MI_EXIT ? C_DIM : C_TEXT, AL_VCENTER, MENU_LABELS[i]);
+        char badge[8] = "";
+        u32 bc = C_ACCENT;
+        if (i == MI_GAMES && A.my_turn_count) snprintf(badge, sizeof badge, "%d", A.my_turn_count);
+        if (i == MI_INCOMING && A.ninc) { snprintf(badge, sizeof badge, "%d", A.ninc); bc = C_BLUE; }
+        if (badge[0]) {
+            C2D_DrawCircleSolid(290, y + (ROW_H - 4) / 2, 0.5f, 9, bc);
+            ui_text(290, y + (ROW_H - 4) / 2, 0.42f, C_TEXT, AL_CENTER | AL_VCENTER, badge);
+        }
     }
 }
 
@@ -1078,34 +1368,54 @@ static void open_setup(int kind)
 {
     A.setup_kind = kind;
     A.row_sel = 0;
-    int n = (kind == SETUP_SEEK) ? N_SEEK_TC : N_CHAL_TC;
-    if (A.tc_sel >= n) A.tc_sel = 0;
     A.state = ST_SETUP;
 }
 
 static void menu_activate(int i)
 {
+    sound_play(SND_CLICK);
     switch (i) {
     case MI_SEEK: open_setup(SETUP_SEEK); break;
     case MI_FRIEND: open_setup(SETUP_FRIEND); break;
     case MI_AI: open_setup(SETUP_AI); break;
     case MI_GAMES: open_mygames(); break;
     case MI_INCOMING: open_incoming(); break;
-    case MI_TOKEN: A.error[0] = 0; A.state = ST_TOKEN; break;
-    case MI_EXIT: A.quit = 1; break;
+    case MI_SETTINGS: A.set_sel = 0; A.set_scroll = 0; A.state = ST_SETTINGS; break;
+    case MI_EXIT: A.modal = MODAL_QUIT; break;
     }
 }
 
-static void input_menu(u32 kd, const touchPosition *tp)
+static void input_menu(u32 kd, u32 kh, const touchPosition *tp)
 {
-    if (kd & KEY_DOWN) A.menu_sel = (A.menu_sel + 1) % MI_COUNT;
-    if (kd & KEY_UP) A.menu_sel = (A.menu_sel + MI_COUNT - 1) % MI_COUNT;
+    if (repeat_key(kd, kh, KEY_DOWN)) A.menu_sel = (A.menu_sel + 1) % MI_COUNT;
+    if (repeat_key(kd, kh, KEY_UP)) A.menu_sel = (A.menu_sel + MI_COUNT - 1) % MI_COUNT;
     if (kd & KEY_A) menu_activate(A.menu_sel);
     if (kd & KEY_X) open_incoming();
-    if (kd & KEY_START) A.quit = 1;
+    if (kd & KEY_START) A.modal = MODAL_QUIT;
     if (kd & KEY_TOUCH) {
-        int i = (tp->py - 1) / ROW_H;
-        if (i >= 0 && i < MI_COUNT && tp->px >= 10 && tp->px < 310) { A.menu_sel = i; menu_activate(i); }
+        int i = (tp->py - 4) / ROW_H;
+        if (i >= 0 && i < MI_COUNT && tp->px >= 8 && tp->px < 310) { A.menu_sel = i; menu_activate(i); }
+    }
+}
+
+/* ======================================================================== */
+/* Generic option rows (setup + settings)                                    */
+/* ======================================================================== */
+
+static void draw_row(float y, const char *label, const char *value, int selected, int kind /*0 choice,1 action,2 text,3 primary*/)
+{
+    float h = ROW_H - 4;
+    if (kind == 3) { ui_button(8, y, 304, h + 2, label, BTN_PRIMARY, selected); return; }
+    ui_rrect(9, y + 2, 302, h, 7, C_SHADOW);
+    if (selected) ui_ring(8, y, 302, h, 7, 2, C_TEXT, C_SURFACE3);
+    else ui_rrect(8, y, 302, h, 7, C_SURFACE);
+    ui_text(20, y + h / 2, 0.48f, kind == 1 ? C_TEXT : C_DIM, AL_VCENTER, label);
+    if (kind == 0 && value) {
+        ui_text(162, y + h / 2, 0.5f, C_FAINT, AL_CENTER | AL_VCENTER, "<");
+        ui_text_fit(232, y + h / 2, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, 120, value);
+        ui_text(300, y + h / 2, 0.5f, C_FAINT, AL_CENTER | AL_VCENTER, ">");
+    } else if (value) {
+        ui_text_fit(300, y + h / 2, 0.48f, C_TEXT, AL_RIGHT | AL_VCENTER, 150, value);
     }
 }
 
@@ -1126,48 +1436,33 @@ static int setup_rows(int *rows)
     return n;
 }
 
-static const TimeCtl *setup_tc_list(int *n)
+static const TimeCtl *setup_tc(int *n, int **sel)
 {
-    if (A.setup_kind == SETUP_SEEK) { *n = N_SEEK_TC; return SEEK_TC; }
-    *n = N_CHAL_TC;
+    if (A.setup_kind == SETUP_SEEK) { *n = N_SEEK_TC; *sel = &S.seek_tc; return SEEK_TC; }
+    *n = N_CHAL_TC; *sel = &S.chal_tc;
     return CHAL_TC;
-}
-
-static void row_text(int row, char *label, char *value, size_t n)
-{
-    int ntc;
-    const TimeCtl *tcs = setup_tc_list(&ntc);
-    switch (row) {
-    case ROW_USER: copy(label, n, "Opponent"); copy(value, n, A.friend_name[0] ? A.friend_name : "(tap to type)"); break;
-    case ROW_LEVEL: copy(label, n, "AI level"); snprintf(value, n, "%d", A.level_sel + 1); break;
-    case ROW_TC: copy(label, n, "Time"); copy(value, n, tcs[A.tc_sel].label); break;
-    case ROW_COLOR: copy(label, n, "Your color"); copy(value, n, COLOR_OPTS[A.color_sel]); break;
-    case ROW_RATED: copy(label, n, "Mode"); copy(value, n, RATED_OPTS[A.rated_sel]); break;
-    case ROW_START:
-        copy(label, n, A.setup_kind == SETUP_FRIEND ? "Send challenge" : A.setup_kind == SETUP_AI ? "Start game" : "Start seeking");
-        value[0] = 0;
-        break;
-    case ROW_BACK: copy(label, n, "Back"); value[0] = 0; break;
-    }
 }
 
 static void row_change(int row, int d)
 {
-    int ntc;
-    setup_tc_list(&ntc);
+    int ntc, *tsel;
+    setup_tc(&ntc, &tsel);
     switch (row) {
-    case ROW_LEVEL: A.level_sel = (A.level_sel + d + 8) % 8; break;
-    case ROW_TC: A.tc_sel = (A.tc_sel + d + ntc) % ntc; break;
-    case ROW_COLOR: A.color_sel = (A.color_sel + d + 3) % 3; break;
-    case ROW_RATED: A.rated_sel ^= 1; break;
+    case ROW_LEVEL: S.ai_level = (S.ai_level + d + 8) % 8; break;
+    case ROW_TC: *tsel = (*tsel + d + ntc) % ntc; break;
+    case ROW_COLOR: S.color = (S.color + d + 3) % 3; break;
+    case ROW_RATED: S.rated ^= 1; break;
+    default: return;
     }
+    sound_play(SND_CLICK);
 }
 
 static void row_activate(int row)
 {
     switch (row) {
-    case ROW_USER: keyboard("Lichess username", A.friend_name, A.friend_name, sizeof A.friend_name, 0); break;
+    case ROW_USER: keyboard("Lichess username", S.friend_name, S.friend_name, sizeof S.friend_name); break;
     case ROW_START:
+        sound_play(SND_CLICK);
         if (A.setup_kind == SETUP_SEEK) start_seek();
         else if (A.setup_kind == SETUP_FRIEND) start_friend_challenge();
         else start_ai();
@@ -1180,61 +1475,233 @@ static void row_activate(int row)
 static void top_setup(void)
 {
     static const char *titles[] = {"Play online", "Challenge a friend", "Play Stockfish"};
-    draw_header(titles[A.setup_kind]);
-    int ntc;
-    const TimeCtl *tcs = setup_tc_list(&ntc);
-    const TimeCtl *tc = &tcs[A.tc_sel];
-    if (tc->days) textf(14, 70, 0.5f, C_TEXT, 0, "Correspondence: %d day%s per move.", tc->days, tc->days > 1 ? "s" : "");
-    else textf(14, 70, 0.5f, C_TEXT, 0, "%d minute%s + %d second%s per move.", tc->minutes, tc->minutes > 1 ? "s" : "",
-               tc->inc, tc->inc == 1 ? "" : "s");
-    if (A.setup_kind == SETUP_SEEK)
-        text(14, 100, 0.45f, C_DIM, 0, "Lichess only lets apps like this one seek rapid,\nclassical and correspondence games.\nClosing the seek (B) cancels it.");
-    else if (A.setup_kind == SETUP_FRIEND)
-        text(14, 100, 0.45f, C_DIM, 0, "Real-time challenges stay open while you wait.\nCorrespondence challenges stay open until answered.");
-    else
-        text(14, 100, 0.45f, C_DIM, 0, "Level 1 is gentle, level 8 is full-strength Stockfish.");
-    text(14, 186, 0.42f, C_DIM, 0, "Up/Down: row   Left/Right: change   A: select   B: back");
+    ui_header(titles[A.setup_kind], A.my_name);
+    int ntc, *tsel;
+    const TimeCtl *tcs = setup_tc(&ntc, &tsel);
+    if (*tsel >= ntc) *tsel = 0;
+    const TimeCtl *tc = &tcs[*tsel];
+    ui_card(12, 38, 376, 172, C_SURFACE);
+    if (tc->days) {
+        ui_textf(26, 52, 0.9f, C_TEXT, 0, "%d day%s", tc->days, tc->days > 1 ? "s" : "");
+        ui_text(26, 90, 0.45f, C_DIM, 0, "Correspondence: per move, no clock pressure.");
+    } else {
+        ui_text(26, 50, 0.95f, C_TEXT, 0, tc->label);
+        ui_textf(26, 90, 0.45f, C_DIM, 0, "%d minute%s + %d second%s per move", tc->minutes, tc->minutes > 1 ? "s" : "",
+                 tc->inc, tc->inc == 1 ? "" : "s");
+    }
+    const char *note = A.setup_kind == SETUP_SEEK
+        ? "Lichess only lets apps like this one seek rapid,\nclassical and correspondence games."
+        : A.setup_kind == SETUP_FRIEND ? "Real-time challenges stay open while you wait.\nCorrespondence challenges stay open until answered."
+        : "Level 1 is gentle, level 8 is full-strength Stockfish.";
+    ui_text(26, 124, 0.45f, C_DIM, 0, note);
+    if (A.setup_kind == SETUP_AI) ui_chip(26, 176, "vs Stockfish", C_SURFACE3, C_TEXT);
+    else ui_chip(26, 176, RATED_OPTS[S.rated], S.rated ? C_ACCENT : C_SURFACE3, C_TEXT);
+    ui_hintbar(G_DPAD " Change    " G_A " Select    " G_B " Back");
 }
 
 static void bottom_setup(void)
 {
     int rows[8], n = setup_rows(rows);
-    char label[48], value[48];
+    int ntc, *tsel;
+    const TimeCtl *tcs = setup_tc(&ntc, &tsel);
+    char value[48];
     for (int i = 0; i < n; i++) {
-        float y = 1 + i * ROW_H;
-        row_text(rows[i], label, value, sizeof label);
-        int selected = (i == A.row_sel);
-        if (rows[i] == ROW_START) { button(10, y, 300, ROW_H, label, C_ACCENT, selected); continue; }
-        if (rows[i] == ROW_BACK) { button(10, y, 300, ROW_H, label, C_PANEL2, selected); continue; }
-        rect(11, y + 1, 298, ROW_H - 2, selected ? C_PANEL2 : C_PANEL);
-        if (selected) outline(11, y + 1, 298, ROW_H - 2, 2, C_TEXT);
-        text(20, y + ROW_H / 2, 0.5f, C_DIM, AL_VCENTER, label);
-        if (rows[i] == ROW_USER) text(235, y + ROW_H / 2, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, value);
-        else {
-            text(160, y + ROW_H / 2, 0.5f, C_DIM, AL_CENTER | AL_VCENTER, "<");
-            text(235, y + ROW_H / 2, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, value);
-            text(300, y + ROW_H / 2, 0.5f, C_DIM, AL_CENTER | AL_VCENTER, ">");
+        float y = 4 + i * ROW_H;
+        int sel = (i == A.row_sel);
+        switch (rows[i]) {
+        case ROW_USER: draw_row(y, "Opponent", S.friend_name[0] ? S.friend_name : "Tap to enter", sel, 2); break;
+        case ROW_LEVEL: snprintf(value, sizeof value, "Level %d", S.ai_level + 1); draw_row(y, "Strength", value, sel, 0); break;
+        case ROW_TC: draw_row(y, "Time", tcs[*tsel].label, sel, 0); break;
+        case ROW_COLOR: draw_row(y, "Your color", COLOR_OPTS[S.color], sel, 0); break;
+        case ROW_RATED: draw_row(y, "Mode", RATED_OPTS[S.rated], sel, 0); break;
+        case ROW_START:
+            draw_row(y, A.setup_kind == SETUP_FRIEND ? "Send challenge" : A.setup_kind == SETUP_AI ? "Start game" : "Start seeking",
+                     NULL, sel, 3);
+            break;
+        case ROW_BACK: draw_row(y, "Back", NULL, sel, 1); break;
         }
     }
 }
 
-static void input_setup(u32 kd, const touchPosition *tp)
+static void input_setup(u32 kd, u32 kh, const touchPosition *tp)
 {
     int rows[8], n = setup_rows(rows);
-    if (kd & KEY_DOWN) A.row_sel = (A.row_sel + 1) % n;
-    if (kd & KEY_UP) A.row_sel = (A.row_sel + n - 1) % n;
-    if (kd & KEY_LEFT) row_change(rows[A.row_sel], -1);
-    if (kd & KEY_RIGHT) row_change(rows[A.row_sel], 1);
+    if (repeat_key(kd, kh, KEY_DOWN)) A.row_sel = (A.row_sel + 1) % n;
+    if (repeat_key(kd, kh, KEY_UP)) A.row_sel = (A.row_sel + n - 1) % n;
+    if (repeat_key(kd, kh, KEY_LEFT)) row_change(rows[A.row_sel], -1);
+    if (repeat_key(kd, kh, KEY_RIGHT)) row_change(rows[A.row_sel], 1);
     if (kd & KEY_A) { row_activate(rows[A.row_sel]); return; }
     if (kd & KEY_B) { go_menu(); return; }
     if (kd & KEY_TOUCH) {
-        int i = (tp->py - 1) / ROW_H;
-        if (i < 0 || i >= n || tp->px < 10 || tp->px >= 310) return;
+        int i = (tp->py - 4) / ROW_H;
+        if (i < 0 || i >= n || tp->px < 8 || tp->px >= 312) return;
         A.row_sel = i;
         int r = rows[i];
         if (r == ROW_START || r == ROW_BACK || r == ROW_USER) row_activate(r);
-        else if (tp->px >= 140 && tp->px < 200) row_change(r, -1);
-        else if (tp->px >= 200) row_change(r, 1);
+        else if (tp->px >= 140 && tp->px < 230) row_change(r, -1);
+        else if (tp->px >= 230) row_change(r, 1);
+    }
+}
+
+/* ======================================================================== */
+/* Screens: settings                                                         */
+/* ======================================================================== */
+
+enum { SR_PIECES, SR_BOARD, SR_SOUND, SR_VOLUME, SR_ANIM, SR_HINTS, SR_COORDS, SR_DRAG, SR_AWAKE, SR_TOKEN, SR_ABOUT, SR_BACK, SR_COUNT };
+#define SET_VISIBLE 7
+
+static void settings_value(int r, char *v, size_t n)
+{
+    static const char *ANIM[] = {"Off", "Fast", "Smooth"};
+    v[0] = 0;
+    switch (r) {
+    case SR_PIECES: copy(v, n, g_nsets ? g_sets[current_set_index()] : "Built-in"); if (v[0] >= 'a' && v[0] <= 'z') v[0] -= 32; break;
+    case SR_BOARD: copy(v, n, theme()->name); break;
+    case SR_SOUND: copy(v, n, !sound_available() ? "Unavailable" : S.sound ? "On" : "Off"); break;
+    case SR_VOLUME: snprintf(v, n, "%d", S.volume); break;
+    case SR_ANIM: copy(v, n, ANIM[S.anim]); break;
+    case SR_HINTS: copy(v, n, S.legal_hints ? "On" : "Off"); break;
+    case SR_COORDS: copy(v, n, S.coords ? "On" : "Off"); break;
+    case SR_DRAG: copy(v, n, S.drag ? "On" : "Off"); break;
+    case SR_AWAKE: copy(v, n, S.keep_awake ? "On" : "Off"); break;
+    case SR_TOKEN: copy(v, n, A.my_name); break;
+    default: break;
+    }
+}
+
+static const char *SETTINGS_LABELS[] = {"Piece set", "Board", "Sounds", "Volume", "Animation", "Move hints",
+                                        "Coordinates", "Drag pieces", "Keep awake", "Change token", "About", "Back"};
+
+static void settings_change(int r, int d)
+{
+    switch (r) {
+    case SR_PIECES:
+        if (g_nsets > 1) {
+            int i = (current_set_index() + d + g_nsets) % g_nsets;
+            copy(S.piece_set, sizeof S.piece_set, g_sets[i]);
+            load_piece_set(S.piece_set);
+        }
+        break;
+    case SR_BOARD: S.board_theme = (S.board_theme + d + N_THEMES) % N_THEMES; break;
+    case SR_SOUND: S.sound ^= 1; sound_set(S.sound, S.volume); break;
+    case SR_VOLUME: S.volume += d; if (S.volume < 1) S.volume = 1; if (S.volume > 10) S.volume = 10; sound_set(S.sound, S.volume); break;
+    case SR_ANIM: S.anim = (S.anim + d + 3) % 3; break;
+    case SR_HINTS: S.legal_hints ^= 1; break;
+    case SR_COORDS: S.coords ^= 1; break;
+    case SR_DRAG: S.drag ^= 1; break;
+    case SR_AWAKE: S.keep_awake ^= 1; break;
+    default: return;
+    }
+    sound_play(r == SR_VOLUME || r == SR_SOUND ? SND_MOVE : SND_CLICK);
+}
+
+static void settings_leave(void)
+{
+    settings_save();
+    go_menu();
+}
+
+static void settings_activate(int r)
+{
+    if (r == SR_TOKEN) { A.error[0] = 0; A.state = ST_TOKEN; settings_save(); }
+    else if (r == SR_BACK) settings_leave();
+    else if (r != SR_ABOUT) settings_change(r, 1);
+}
+
+static void draw_preview_board(float x0, float y0, float s)
+{
+    static Position demo;
+    static int init;
+    if (!init) { pos_from_fen(&demo, "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"); init = 1; }
+    ui_rrect(x0 - 3, y0 - 3, 8 * s + 6, 8 * s + 6, 4, C_SHADOW);
+    draw_board_squares(x0, y0, s, 0, S.coords);
+    draw_position(&demo, x0, y0, s, 0, -1, -1);
+}
+
+static void top_settings(void)
+{
+    ui_header("Settings", A.my_name);
+    int r = A.set_sel;
+    if (r == SR_PIECES || r == SR_BOARD || r == SR_COORDS) {
+        draw_preview_board(12, 36, 22);
+        float x = 200;
+        if (r == SR_PIECES) {
+            const SetCredit *c = set_credit(S.piece_set);
+            char nm[24];
+            copy(nm, sizeof nm, S.piece_set);
+            if (nm[0] >= 'a' && nm[0] <= 'z') nm[0] -= 32;
+            ui_text(x, 44, 0.6f, C_TEXT, 0, nm);
+            if (c) { ui_textf(x, 72, 0.45f, C_DIM, 0, "by %s", c->author); ui_textf(x, 92, 0.45f, C_DIM, 0, "License: %s", c->license); }
+            ui_textf(x, 124, 0.42f, C_FAINT, 0, "%d sets available", g_nsets);
+        } else if (r == SR_BOARD) {
+            ui_text(x, 44, 0.6f, C_TEXT, 0, theme()->name);
+            ui_text(x, 72, 0.45f, C_DIM, 0, "Board colours");
+        } else {
+            ui_text(x, 44, 0.6f, C_TEXT, 0, "Coordinates");
+            ui_text(x, 72, 0.45f, C_DIM, 0, "Files and ranks on the\nboard edge.");
+        }
+    } else if (r == SR_ABOUT) {
+        ui_card(12, 36, 376, 178, C_SURFACE);
+        ui_text(24, 44, 0.55f, C_TEXT, 0, "Lichess 3DS");
+        ui_text(24, 66, 0.42f, C_DIM, 0, "Unofficial client using the Lichess Board API.\nNot affiliated with Lichess.");
+        ui_text(24, 102, 0.42f, C_TEXT, 0, "Piece sets from the Lichess project:");
+        float y = 120;
+        for (int i = 0; i < g_nsets && y < 204; i++) {
+            const SetCredit *c = set_credit(g_sets[i]);
+            if (c) ui_textf(i % 2 ? 206 : 24, y, 0.38f, C_DIM, 0, "%s: %s (%s)", c->set, c->author, c->license);
+            if (i % 2) y += 15;
+        }
+    } else {
+        static const char *HELP[SR_COUNT] = {
+            "", "", "Move, capture, check and clock sounds.\nNeeds SD:/3ds/dspfirm.cdc (run DSP1 once).",
+            "Sound volume.", "How pieces slide when a move is played.", "Show legal moves for the selected piece.",
+            "", "Move by dragging pieces with the stylus.\nTapping a piece, then a square, always works.",
+            "Keep running when the lid is closed during\na live game, so the connection stays up.",
+            "Use a different Lichess account.", "", "Save settings and return to the menu.",
+        };
+        ui_card(12, 38, 376, 100, C_SURFACE);
+        ui_text(26, 50, 0.6f, C_TEXT, 0, SETTINGS_LABELS[r]);
+        ui_text(26, 80, 0.45f, C_DIM, 0, HELP[r]);
+        if (r == SR_SOUND && !sound_available())
+            ui_text(26, 150, 0.45f, C_AMBER, 0, "Audio isn't available: dspfirm.cdc is missing.");
+    }
+    ui_hintbar(G_DPAD " Change    " G_A " Select    " G_B " Save & back");
+}
+
+static void bottom_settings(void)
+{
+    if (A.set_sel < A.set_scroll) A.set_scroll = A.set_sel;
+    if (A.set_sel >= A.set_scroll + SET_VISIBLE) A.set_scroll = A.set_sel - SET_VISIBLE + 1;
+    char v[48];
+    for (int i = 0; i < SET_VISIBLE && A.set_scroll + i < SR_COUNT; i++) {
+        int r = A.set_scroll + i;
+        settings_value(r, v, sizeof v);
+        int kind = (r == SR_TOKEN || r == SR_ABOUT || r == SR_BACK) ? 1 : 0;
+        draw_row(4 + i * ROW_H, SETTINGS_LABELS[r], v[0] ? v : NULL, r == A.set_sel, kind);
+    }
+    /* scroll indicator */
+    float track = SET_VISIBLE * ROW_H - 8, thumb = track * SET_VISIBLE / SR_COUNT;
+    ui_rrect(314, 6, 3, track, 1, C_SURFACE);
+    ui_rrect(314, 6 + (track - thumb) * A.set_scroll / (SR_COUNT - SET_VISIBLE), 3, thumb, 1, C_FAINT);
+}
+
+static void input_settings(u32 kd, u32 kh, const touchPosition *tp)
+{
+    if (repeat_key(kd, kh, KEY_DOWN)) A.set_sel = (A.set_sel + 1) % SR_COUNT;
+    if (repeat_key(kd, kh, KEY_UP)) A.set_sel = (A.set_sel + SR_COUNT - 1) % SR_COUNT;
+    if (repeat_key(kd, kh, KEY_LEFT)) settings_change(A.set_sel, -1);
+    if (repeat_key(kd, kh, KEY_RIGHT)) settings_change(A.set_sel, 1);
+    if (kd & KEY_A) settings_activate(A.set_sel);
+    if (kd & KEY_B) settings_leave();
+    if (kd & KEY_TOUCH) {
+        int i = (tp->py - 4) / ROW_H;
+        if (i < 0 || i >= SET_VISIBLE || tp->px < 8 || tp->px >= 312) return;
+        int r = A.set_scroll + i;
+        if (r >= SR_COUNT) return;
+        A.set_sel = r;
+        if (r == SR_TOKEN || r == SR_ABOUT || r == SR_BACK) settings_activate(r);
+        else if (tp->px >= 140 && tp->px < 230) settings_change(r, -1);
+        else if (tp->px >= 230) settings_change(r, 1);
     }
 }
 
@@ -1242,38 +1709,57 @@ static void input_setup(u32 kd, const touchPosition *tp)
 /* Screens: waiting / my games / incoming                                    */
 /* ======================================================================== */
 
+static void draw_spinner(float cx, float cy, float r)
+{
+    float t = (now_ms() % 1200) / 1200.0f;
+    for (int i = 0; i < 8; i++) {
+        float a = (i / 8.0f + t) * 6.2831853f;
+        u8 alpha = (u8)(40 + 215 * i / 7);
+        C2D_DrawCircleSolid(cx + r * cosf(a), cy + r * sinf(a), 0.5f, 3.2f, RGBA(0x7F, 0xB8, 0x3A, alpha));
+    }
+}
+
 static void top_waiting(void)
 {
-    draw_header("Lichess for 3DS");
-    text(200, 100, 0.55f, C_TEXT, AL_CENTER | AL_VCENTER, A.wait_text);
+    ui_header("Lichess 3DS", A.my_name);
+    ui_card(12, 38, 376, 172, C_SURFACE);
+    draw_spinner(200, 84, 18);
+    ui_text(200, 140, 0.55f, C_TEXT, AL_CENTER | AL_VCENTER, A.wait_text);
     int secs = (int)((now_ms() - A.wait_started) / 1000);
-    textf(200, 160, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "%d:%02d", secs / 60, secs % 60);
+    ui_textf(200, 186, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "%d:%02d", secs / 60, secs % 60);
+    if (A.wait_kind == WAIT_SEEK || A.wait_kind == WAIT_CHALLENGE) ui_hintbar(G_B " Cancel");
 }
 
 static void bottom_waiting(void)
 {
-    if (A.wait_kind == WAIT_SEEK || A.wait_kind == WAIT_CHALLENGE)
-        button(40, 80, 240, 70, "Cancel (B)", C_RED, 0);
+    bottom_pattern();
+    if (A.wait_kind == WAIT_SEEK || A.wait_kind == WAIT_CHALLENGE) ui_button(40, 86, 240, 64, "Cancel", BTN_DANGER, 0);
 }
 
 static void input_waiting(u32 kd, const touchPosition *tp)
 {
     if (A.wait_kind != WAIT_SEEK && A.wait_kind != WAIT_CHALLENGE) return;
-    if ((kd & KEY_B) || ((kd & KEY_TOUCH) && hit(tp, 40, 80, 240, 70))) cancel_waiting();
+    if ((kd & KEY_B) || ((kd & KEY_TOUCH) && ui_hit(tp, 40, 86, 240, 64))) cancel_waiting();
 }
 
 #define GAMES_VISIBLE 6
 
 static void top_mygames(void)
 {
-    draw_header("My games");
-    if (A.games_loading) { text(200, 120, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, "Loading..."); return; }
-    if (!A.ngames) { text(200, 120, 0.5f, C_DIM, AL_CENTER | AL_VCENTER, "No ongoing games."); return; }
+    ui_header("My games", A.my_name);
+    ui_card(12, 38, 376, 172, C_SURFACE);
+    if (A.games_loading) { draw_spinner(200, 110, 16); ui_hintbar(G_B " Back"); return; }
+    if (!A.ngames) {
+        ui_text(200, 110, 0.55f, C_DIM, AL_CENTER | AL_VCENTER, "No ongoing games");
+        ui_hintbar(G_Y " Refresh    " G_B " Back");
+        return;
+    }
     GameEntry *g = &A.games[A.games_sel];
-    textf(14, 60, 0.6f, C_TEXT, 0, "vs %s", g->opp);
-    text(14, 92, 0.45f, C_DIM, 0, g->info);
-    text(14, 116, 0.5f, g->my_turn ? C_ACCENT : C_DIM, 0, g->my_turn ? "Your move" : "Waiting for opponent");
-    text(14, 186, 0.42f, C_DIM, 0, "A: open   Y: refresh   B: back");
+    ui_text_fit(26, 50, 0.65f, C_TEXT, 0, 350, g->opp);
+    ui_text(26, 84, 0.45f, C_DIM, 0, g->info);
+    if (g->my_turn) ui_chip(26, 112, "Your move", C_ACCENT, C_TEXT);
+    else ui_chip(26, 112, "Waiting for opponent", C_SURFACE3, C_DIM);
+    ui_hintbar(G_A " Open    " G_Y " Refresh    " G_B " Back");
 }
 
 static void bottom_mygames(void)
@@ -1282,66 +1768,69 @@ static void bottom_mygames(void)
     if (first < 0) first = 0;
     for (int i = 0; i < GAMES_VISIBLE && first + i < A.ngames; i++) {
         GameEntry *g = &A.games[first + i];
-        float y = 1 + i * ROW_H;
+        float y = 4 + i * ROW_H;
         int sel = (first + i == A.games_sel);
-        rect(11, y + 1, 298, ROW_H - 2, sel ? C_PANEL2 : C_PANEL);
-        if (sel) outline(11, y + 1, 298, ROW_H - 2, 2, C_TEXT);
-        if (g->my_turn) rect(11, y + 1, 6, ROW_H - 2, C_ACCENT);
-        text(24, y + ROW_H / 2, 0.48f, C_TEXT, AL_VCENTER, g->opp);
+        ui_rrect(9, y + 2, 302, ROW_H - 4, 7, C_SHADOW);
+        if (sel) ui_ring(8, y, 302, ROW_H - 4, 7, 2, C_TEXT, C_SURFACE3);
+        else ui_rrect(8, y, 302, ROW_H - 4, 7, C_SURFACE);
+        C2D_DrawCircleSolid(22, y + (ROW_H - 4) / 2, 0.5f, 4, g->my_turn ? C_ACCENT : C_FAINT);
+        ui_text_fit(34, y + (ROW_H - 4) / 2, 0.48f, C_TEXT, AL_VCENTER, 260, g->opp);
     }
-    button(10, 206, 148, 33, "Back", C_PANEL2, 0);
-    button(162, 206, 148, 33, "Refresh", C_PANEL2, 0);
+    ui_button(8, 204, 150, 33, "Back", BTN_GHOST, 0);
+    ui_button(162, 204, 150, 33, "Refresh", BTN_NORMAL, 0);
 }
 
-static void input_mygames(u32 kd, const touchPosition *tp)
+static void input_mygames(u32 kd, u32 kh, const touchPosition *tp)
 {
-    if ((kd & KEY_DOWN) && A.games_sel + 1 < A.ngames) A.games_sel++;
-    if ((kd & KEY_UP) && A.games_sel > 0) A.games_sel--;
-    if ((kd & KEY_A) && A.ngames) { enter_game(A.games[A.games_sel].id); return; }
+    if (repeat_key(kd, kh, KEY_DOWN) && A.games_sel + 1 < A.ngames) A.games_sel++;
+    if (repeat_key(kd, kh, KEY_UP) && A.games_sel > 0) A.games_sel--;
+    if ((kd & KEY_A) && A.ngames && !A.games_loading) { enter_game(A.games[A.games_sel].id); return; }
     if (kd & KEY_Y) { open_mygames(); return; }
     if (kd & KEY_B) { go_menu(); return; }
     if (kd & KEY_X) { open_incoming(); return; }
     if (kd & KEY_TOUCH) {
-        if (hit(tp, 10, 206, 148, 33)) { go_menu(); return; }
-        if (hit(tp, 162, 206, 148, 33)) { open_mygames(); return; }
+        if (ui_hit(tp, 8, 204, 150, 33)) { go_menu(); return; }
+        if (ui_hit(tp, 162, 204, 150, 33)) { open_mygames(); return; }
         int first = A.games_sel - GAMES_VISIBLE + 1;
         if (first < 0) first = 0;
-        int i = (tp->py - 1) / ROW_H;
-        if (i >= 0 && i < GAMES_VISIBLE && first + i < A.ngames) enter_game(A.games[first + i].id);
+        int i = (tp->py - 4) / ROW_H;
+        if (i >= 0 && i < GAMES_VISIBLE && first + i < A.ngames && !A.games_loading) enter_game(A.games[first + i].id);
     }
 }
 
 static void top_incoming(void)
 {
-    draw_header("Incoming challenge");
+    ui_header("Incoming challenge", A.my_name);
     if (!A.ninc) return;
     Incoming *c = &A.inc[0];
-    if (c->rating) textf(14, 60, 0.65f, C_TEXT, 0, "%s (%d)", c->name, c->rating);
-    else text(14, 60, 0.65f, C_TEXT, 0, c->name);
-    textf(14, 96, 0.5f, C_TEXT, 0, "%s, %s, %s", c->tc, c->rated ? "rated" : "casual", c->speed);
-    textf(14, 120, 0.5f, C_TEXT, 0, "You play: %s", c->your_color);
-    int warn_y = 146;
-    if (strcmp(c->variant, "standard")) { textf(14, warn_y, 0.45f, C_RED, 0, "Variant '%s' isn't supported here.", c->variant); warn_y += 20; }
-    if (!strcmp(c->speed, "bullet") || !strcmp(c->speed, "ultraBullet"))
-        text(14, warn_y, 0.45f, C_RED, 0, "Too fast: Lichess won't allow it via the Board API.");
-    if (A.ninc > 1) textf(14, 186, 0.42f, C_DIM, 0, "%d more waiting", A.ninc - 1);
+    ui_card(12, 38, 376, 172, C_SURFACE);
+    if (c->rating) ui_textf(26, 50, 0.7f, C_TEXT, 0, "%s (%d)", c->name, c->rating);
+    else ui_text(26, 50, 0.7f, C_TEXT, 0, c->name);
+    ui_textf(26, 88, 0.5f, C_TEXT, 0, "%s, %s", c->tc, c->rated ? "rated" : "casual");
+    ui_textf(26, 110, 0.5f, C_DIM, 0, "You play: %s", c->your_color);
+    float y = 138;
+    if (strcmp(c->variant, "standard")) { ui_textf(26, y, 0.45f, C_RED, 0, "Variant '%s' isn't supported here.", c->variant); y += 18; }
+    if (!strcmp(c->speed, "bullet") || !strcmp(c->speed, "ultraBullet")) { ui_text(26, y, 0.45f, C_RED, 0, "Too fast: Lichess won't allow it via the Board API."); y += 18; }
+    if (game_is_live()) ui_text(26, y, 0.45f, C_AMBER, 0, "You're in a game right now.");
+    if (A.ninc > 1) ui_textf(26, 190, 0.42f, C_FAINT, 0, "%d more waiting", A.ninc - 1);
+    ui_hintbar(G_A " Accept    " G_Y " Decline    " G_B " Back");
 }
 
 static void bottom_incoming(void)
 {
+    bottom_pattern();
     if (!A.ninc) return;
-    button(10, 20, 145, 120, "Accept (A)", C_ACCENT, 0);
-    button(165, 20, 145, 120, "Decline (Y)", C_RED, 0);
-    button(10, 170, 300, 50, "Back (B)", C_PANEL2, 0);
+    ui_button(10, 20, 148, 120, "Accept", BTN_PRIMARY, 0);
+    ui_button(162, 20, 148, 120, "Decline", BTN_DANGER, 0);
+    ui_button(10, 168, 300, 50, "Back", BTN_GHOST, 0);
 }
 
 static void input_incoming(u32 kd, const touchPosition *tp)
 {
     int touch = kd & KEY_TOUCH;
-    if ((kd & KEY_A) || (touch && hit(tp, 10, 20, 145, 120))) accept_incoming();
-    else if ((kd & KEY_Y) || (touch && hit(tp, 165, 20, 145, 120))) decline_incoming();
-    else if ((kd & KEY_B) || (touch && hit(tp, 10, 170, 300, 50)))
-        A.state = (A.prev_state == ST_GAME && A.game.id[0]) ? ST_GAME : ST_MENU;
+    if ((kd & KEY_A) || (touch && ui_hit(tp, 10, 20, 148, 120))) accept_incoming();
+    else if ((kd & KEY_Y) || (touch && ui_hit(tp, 162, 20, 148, 120))) decline_incoming();
+    else if ((kd & KEY_B) || (touch && ui_hit(tp, 10, 168, 300, 50))) back_from_incoming();
 }
 
 /* ======================================================================== */
@@ -1349,41 +1838,6 @@ static void input_incoming(u32 kd, const touchPosition *tp)
 /* ======================================================================== */
 
 #define SQS 30
-
-static void sq_to_screen(int sq, int flipped, float *x, float *y)
-{
-    int f = FILE_OF(sq), r = RANK_OF(sq);
-    *x = (float)((flipped ? 7 - f : f) * SQS);
-    *y = (float)((flipped ? r : 7 - r) * SQS);
-}
-
-static C2D_SpriteSheet g_pieces; /* romfs:/gfx/pieces.t3x; NULL -> fallback discs */
-
-static void draw_piece_scaled(float cx, float cy, int pc, float scale)
-{
-    /* Atlas order (gfx/pieces.t3s): wP wN wB wR wQ wK bP bN bB bR bQ bK */
-    C2D_Image img = C2D_SpriteSheetGetImage(g_pieces, PCOLOR(pc) * 6 + PTYPE(pc) - 1);
-    float half = 15.0f * scale;
-    C2D_DrawImageAt(img, cx - half, cy - half, 0.5f, NULL, scale, scale);
-}
-
-static void draw_piece(float cx, float cy, int pc)
-{
-    if (g_pieces) { draw_piece_scaled(cx, cy, pc, 1.0f); return; }
-    static const char *letters[] = {"", "", "N", "B", "R", "Q", "K"};
-    int white = PCOLOR(pc) == WHITE;
-    u32 fill = white ? RGBA(0xFA, 0xFA, 0xFA, 0xFF) : RGBA(0x24, 0x24, 0x24, 0xFF);
-    u32 edge = white ? RGBA(0x30, 0x30, 0x30, 0xFF) : RGBA(0xDD, 0xDD, 0xDD, 0xFF);
-    if (PTYPE(pc) == PAWN) {
-        C2D_DrawCircleSolid(cx, cy, 0.5f, 8.0f, edge);
-        C2D_DrawCircleSolid(cx, cy, 0.5f, 6.5f, fill);
-        return;
-    }
-    C2D_DrawCircleSolid(cx, cy, 0.5f, 13.0f, edge);
-    C2D_DrawCircleSolid(cx, cy, 0.5f, 11.5f, fill);
-    if (PTYPE(pc) == KING) C2D_DrawCircleSolid(cx, cy, 0.5f, 9.5f, edge), C2D_DrawCircleSolid(cx, cy, 0.5f, 8.5f, fill);
-    text(cx, cy + 1, 0.55f, edge, AL_CENTER | AL_VCENTER, letters[PTYPE(pc)]);
-}
 
 static long clock_ms(int color)
 {
@@ -1394,7 +1848,7 @@ static long clock_ms(int color)
     return t < 0 ? 0 : t;
 }
 
-static void result_text(char *out, size_t n)
+static void result_text(char *title, size_t tn, char *sub, size_t sn)
 {
     Game *g = &A.game;
     const char *why = "Game over";
@@ -1402,174 +1856,335 @@ static void result_text(char *out, size_t n)
     else if (!strcmp(g->status, "resign")) why = "Resignation";
     else if (!strcmp(g->status, "stalemate")) why = "Stalemate";
     else if (!strcmp(g->status, "timeout")) why = "Opponent left";
-    else if (!strcmp(g->status, "draw")) why = "Draw";
+    else if (!strcmp(g->status, "draw")) why = "Draw agreed";
     else if (!strcmp(g->status, "outoftime")) why = "Time out";
     else if (!strcmp(g->status, "aborted")) why = "Game aborted";
     else if (!strcmp(g->status, "noStart")) why = "Game didn't start";
     else if (!strcmp(g->status, "cheat")) why = "Cheat detected";
-    const char *who = !strcmp(g->winner, "white") ? "White wins" : !strcmp(g->winner, "black") ? "Black wins"
-                    : (!strcmp(g->status, "aborted") || !strcmp(g->status, "noStart")) ? "" : "Draw";
-    if (who[0] && strcmp(why, "Draw")) snprintf(out, n, "%s - %s", why, who);
-    else snprintf(out, n, "%s", why);
+    int aborted = !strcmp(g->status, "aborted") || !strcmp(g->status, "noStart");
+    int winner = !strcmp(g->winner, "white") ? WHITE : !strcmp(g->winner, "black") ? BLACK : -1;
+    if (aborted) copy(title, tn, "Aborted");
+    else if (winner < 0) copy(title, tn, "Draw");
+    else if (g->my_color >= 0) copy(title, tn, winner == g->my_color ? "You won!" : "You lost");
+    else copy(title, tn, winner == WHITE ? "White wins" : "Black wins");
+    copy(sub, sn, why);
 }
 
-static void draw_player_bar(float y, int color)
+/* Captured pieces for the player of `color` (pieces of the other colour missing from the board). */
+static void draw_captures(float x, float y, int color, const Position *p)
+{
+    static const int start_count[7] = {0, 8, 2, 2, 2, 1, 0};
+    static const int value[7] = {0, 1, 3, 3, 5, 9, 0};
+    int count[2][7] = {{0}};
+    for (int sq = 0; sq < 64; sq++) if (p->sq[sq]) count[PCOLOR(p->sq[sq])][PTYPE(p->sq[sq])]++;
+    int them = color ^ 1, material = 0;
+    for (int t = PAWN; t <= QUEEN; t++) material += value[t] * (count[color][t] - count[them][t]);
+    static const int order[5] = {PAWN, KNIGHT, BISHOP, ROOK, QUEEN};
+    for (int i = 0; i < 5; i++) {
+        int t = order[i];
+        int missing = start_count[t] - count[them][t];
+        for (int k = 0; k < missing && k < 8; k++) { draw_piece(x + 6, y + 6, MKPIECE(them, t), 0.42f); x += 6; }
+        if (missing > 0) x += 7;
+    }
+    if (material > 0) ui_textf(x + 4, y, 0.4f, C_DIM, 0, "+%d", material);
+}
+
+static void draw_player_card(float y, int color)
 {
     Game *g = &A.game;
-    int to_move = !g->over && g->pos.side == color;
-    rect(0, y, 400, 30, C_PANEL);
-    if (to_move) rect(0, y, 4, 30, C_ACCENT);
-    text(12, y + 15, 0.5f, C_TEXT, AL_VCENTER, color == WHITE ? g->wname : g->bname);
+    int to_move = !g->over && g->pos.side == color && g->loaded;
+    ui_card(4, y, 392, 40, C_SURFACE);
+    if (to_move) ui_rrect(4, y, 5, 40, 2, C_ACCENT);
+    C2D_DrawCircleSolid(22, y + 20, 0.5f, 8, color == WHITE ? RGBA(0x30, 0x30, 0x30, 0xFF) : RGBA(0xBB, 0xBB, 0xBB, 0xFF));
+    C2D_DrawCircleSolid(22, y + 20, 0.5f, 6.5f, color == WHITE ? RGBA(0xF4, 0xF4, 0xF4, 0xFF) : RGBA(0x22, 0x22, 0x22, 0xFF));
+    ui_text_fit(36, y + 4, 0.5f, C_TEXT, 0, 250, color == WHITE ? g->wname : g->bname);
+    static Position sp;
+    static int sp_init;
+    if (!sp_init) { pos_startpos(&sp); sp_init = 1; }
+    if (!memcmp(g->start.sq, sp.sq, 64)) draw_captures(36, y + 23, color, view_pos()); /* standard start only */
+
     if (g->corr) {
-        text(390, y + 15, 0.45f, C_DIM, AL_RIGHT | AL_VCENTER, color == g->pos.side && !g->over ? "to move" : "");
+        if (to_move) ui_chip(318, y + 13, "to move", C_ACCENT, C_TEXT);
         return;
     }
     char clk[16];
-    fmt_clock(clock_ms(color), clk, sizeof clk);
     long ms = clock_ms(color);
-    u32 bg = to_move ? (ms < 20000 ? C_RED : C_ACCENT) : C_PANEL2;
-    rect(300, y + 2, 96, 26, bg);
-    text(348, y + 15, 0.6f, C_TEXT, AL_CENTER | AL_VCENTER, clk);
+    fmt_clock(ms, clk, sizeof clk);
+    u32 bg = to_move ? (ms < 20000 ? C_RED : C_ACCENT) : C_SURFACE2;
+    ui_rrect(300, y + 5, 90, 30, 6, bg);
+    ui_text(345, y + 20, 0.68f, to_move ? C_TEXT : C_DIM, AL_CENTER | AL_VCENTER, clk);
 }
 
 static void top_game(void)
 {
     Game *g = &A.game;
     if (!g->loaded) {
-        text(200, 120, 0.55f, C_TEXT, AL_CENTER | AL_VCENTER, "Loading game...");
-        draw_toast();
+        ui_header("Game", NULL);
+        draw_spinner(200, 110, 16);
+        ui_text(200, 150, 0.5f, C_DIM, AL_CENTER | AL_VCENTER, "Loading game");
+        draw_toast(184);
         return;
     }
     int top_color = g->flipped ? WHITE : BLACK;
-    draw_player_bar(0, top_color);
-    draw_player_bar(210, top_color ^ 1);
+    draw_player_card(3, top_color);
+    draw_player_card(197, top_color ^ 1);
 
-    /* Move list: last 8 full moves */
-    int start_black = g->start.side == BLACK; /* positions that begin with black to move */
-    int total_full = (g->ply + start_black + 1) / 2;
-    int first = total_full > 8 ? total_full - 8 : 0;
-    for (int i = first, row = 0; i < total_full && row < 8; i++, row++) {
+    int d = disp_ply();
+    int browsing = g->view_ply >= 0;
+
+    /* Move list */
+    ui_card(4, 48, 186, 144, C_SURFACE);
+    int start_black = g->start.side == BLACK;
+    int total_rows = (g->ply + start_black + 1) / 2;
+    int hl = d - 1;                                 /* highlighted ply index */
+    int hl_row = hl >= 0 ? (hl + start_black) / 2 : 0;
+    const int VIS = 7;
+    int first = total_rows > VIS ? total_rows - VIS : 0;
+    if (hl_row < first) first = hl_row;
+    if (hl_row >= first + VIS) first = hl_row - VIS + 1;
+    if (!g->ply) ui_text(97, 120, 0.45f, C_FAINT, AL_CENTER | AL_VCENTER, "No moves yet");
+    for (int row = 0; row < VIS && first + row < total_rows; row++) {
+        int i = first + row;
+        float y = 54 + row * 19;
         int wi = i * 2 - start_black, bi = wi + 1;
-        float y = 36 + row * 21;
-        textf(12, y, 0.45f, C_DIM, 0, "%d.", g->start.fullmove + i);
-        if (wi >= 0 && wi < g->ply) text(44, y, 0.45f, C_TEXT, 0, g->san[wi]);
-        if (bi >= 0 && bi < g->ply) text(110, y, 0.45f, C_TEXT, 0, g->san[bi]);
+        ui_textf(12, y + 1, 0.42f, C_FAINT, 0, "%d.", g->start.fullmove + i);
+        int idx[2] = {wi, bi};
+        float xs[2] = {44, 114};
+        for (int k = 0; k < 2; k++) {
+            if (idx[k] < 0 || idx[k] >= g->ply) continue;
+            if (idx[k] == hl) ui_rrect(xs[k] - 5, y - 1, 66, 18, 5, browsing ? C_BLUE : C_SURFACE3);
+            ui_text(xs[k], y, 0.46f, idx[k] == hl ? C_TEXT : C_DIM, 0, g->san[idx[k]]);
+        }
     }
 
-    /* Status column */
-    float x = 190, y = 40;
-    char buf[96];
+    /* Status panel */
+    ui_card(196, 48, 200, 144, C_SURFACE);
+    float x = 208, y = 56;
+    char title[32], sub[48];
     if (g->over) {
-        result_text(buf, sizeof buf);
-        text(x, y, 0.55f, C_ACCENT, 0, buf);
-        y += 26;
-        text(x, y, 0.42f, C_DIM, 0, "START: back to menu");
-        y += 22;
+        result_text(title, sizeof title, sub, sizeof sub);
+        ui_text(x, y, 0.7f, C_TEXT, 0, title);
+        ui_text(x, y + 30, 0.47f, C_DIM, 0, sub);
+        y += 56;
+        if (A.last_action >= 0 && g->my_color >= 0) { ui_text(x, y, 0.42f, C_FAINT, 0, "Tap Again for a rematch-style game"); y += 18; }
     } else if (g->my_color < 0) {
-        text(x, y, 0.5f, C_DIM, 0, "Spectating");
-        y += 24;
-    } else if (g->pending[0]) {
-        text(x, y, 0.5f, C_DIM, 0, "Sending move...");
-        y += 24;
+        ui_text(x, y, 0.55f, C_DIM, 0, "Spectating");
+        y += 26;
     } else {
         int mine = game_my_turn();
-        text(x, y, 0.55f, mine ? C_ACCENT : C_DIM, 0, mine ? "Your turn" : "Opponent's turn");
-        y += 24;
-        if (in_check(&g->pos, g->pos.side)) { text(x, y, 0.5f, C_RED, 0, "Check!"); y += 22; }
-    }
-    if (!g->over && g->my_color >= 0) {
+        ui_text(x, y, 0.6f, mine ? C_ACCENT2 : C_DIM, 0, g->pending[0] ? "Move sent" : mine ? "Your turn" : "Opponent's turn");
+        y += 28;
+        if (in_check(&g->pos, g->pos.side)) { ui_chip(x, y, "Check!", C_RED, C_TEXT); y += 22; }
         int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
         int i_offered = g->my_color == WHITE ? g->wdraw : g->bdraw;
-        if (opp_offers) { text(x, y, 0.45f, C_BLUE, 0, "Draw offered!\nDraw: accept   Y: decline"); y += 40; }
-        else if (i_offered) { text(x, y, 0.45f, C_DIM, 0, "You offered a draw"); y += 20; }
-        if (g->opp_gone) { text(x, y, 0.45f, C_RED, 0, "Opponent left the game"); y += 20; }
+        if (opp_offers) { ui_text(x, y, 0.45f, C_BLUE, 0, "Draw offered"); ui_text(x, y + 16, 0.4f, C_DIM, 0, "Draw: accept   " G_Y ": decline"); y += 36; }
+        else if (i_offered) { ui_text(x, y, 0.42f, C_DIM, 0, "You offered a draw"); y += 18; }
+        if (g->opp_gone) { ui_text(x, y, 0.42f, C_AMBER, 0, "Opponent left the game"); y += 18; }
     }
-    textf(x, 186, 0.42f, C_DIM, 0, "%s%s%s", g->speed, g->speed[0] ? ", " : "", g->rated ? "rated" : "casual");
-    draw_toast();
+    if (browsing) {
+        char b[40];
+        snprintf(b, sizeof b, "Viewing move %d of %d", d, g->ply);
+        ui_chip(x, 150, b, C_BLUE, C_TEXT);
+        ui_text(x, 170, 0.4f, g->new_while_browsing ? C_AMBER : C_DIM, 0, g->new_while_browsing ? "New move! " G_Y " back to live" : G_Y " back to live");
+    } else {
+        char info[48];
+        snprintf(info, sizeof info, "%s%s%s", g->speed, g->speed[0] ? " | " : "", g->rated ? "rated" : "casual");
+        ui_text(x, 172, 0.4f, C_FAINT, 0, info);
+    }
+    draw_toast(160);
+}
+
+static void start_anim_if_needed(void)
+{
+    Game *g = &A.game;
+    int d = disp_ply();
+    if (d == g->shown_ply) return;
+    if (d == g->shown_ply + 1 && S.anim && !g->suppress_anim && d > 0) {
+        const Position *p = view_pos();
+        Move m = g->hist[d - 1];
+        memset(&g->anim, 0, sizeof g->anim);
+        g->anim.active = 1;
+        g->anim.from = m.from;
+        g->anim.to = m.to;
+        g->anim.pc = p->sq[m.to];
+        g->anim.from2 = g->anim.to2 = -1;
+        if (PTYPE(p->sq[m.to]) == KING && abs((int)m.to - (int)m.from) == 2) {
+            g->anim.from2 = m.to > m.from ? m.from + 3 : m.from - 4;
+            g->anim.to2 = m.to > m.from ? m.from + 1 : m.from - 1;
+            g->anim.pc2 = p->sq[g->anim.to2];
+        }
+        g->anim.t0 = now_ms();
+        g->anim.dur = S.anim == 1 ? 90 : 170;
+    } else {
+        g->anim.active = 0;
+    }
+    g->shown_ply = d;
+    g->suppress_anim = 0;
 }
 
 static void bottom_game(void)
 {
     Game *g = &A.game;
-    int check_sq = in_check(&g->pos, g->pos.side) ? king_square(&g->pos, g->pos.side) : -1;
-    for (int sq = 0; sq < 64; sq++) {
+    start_anim_if_needed();
+    const Position *p = view_pos();
+    int d = disp_ply();
+    int live = g->view_ply < 0;
+
+    draw_board_squares(0, 0, SQS, g->flipped, S.coords);
+    /* highlights */
+    if (d > 0) {
+        Move lm = g->hist[d - 1];
         float x, y;
-        sq_to_screen(sq, g->flipped, &x, &y);
-        rect(x, y, SQS, SQS, ((FILE_OF(sq) + RANK_OF(sq)) & 1) ? C_LIGHT : C_DARK);
-        if (g->has_last && (sq == g->last.from || sq == g->last.to)) rect(x, y, SQS, SQS, C_LASTMV);
-        if (sq == g->sel) rect(x, y, SQS, SQS, C_SELECT);
-        if (sq == check_sq) C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 15, C_CHECK);
+        sq_xy(lm.from, g->flipped, 0, 0, SQS, &x, &y); ui_rect(x, y, SQS, SQS, RGBA(0xCD, 0xD2, 0x6A, 0x90));
+        sq_xy(lm.to, g->flipped, 0, 0, SQS, &x, &y); ui_rect(x, y, SQS, SQS, RGBA(0xCD, 0xD2, 0x6A, 0x90));
     }
-    /* coordinates */
-    for (int i = 0; i < 8; i++) {
-        char fl[2] = {(char)('a' + (g->flipped ? 7 - i : i)), 0};
-        char rk[2] = {(char)('1' + (g->flipped ? i : 7 - i)), 0};
-        text(i * SQS + 26, 229, 0.3f, RGBA(0x50, 0x40, 0x30, 0xFF), AL_CENTER, fl);
-        text(2, i * SQS + 1, 0.3f, RGBA(0x50, 0x40, 0x30, 0xFF), 0, rk);
-    }
-    for (int sq = 0; sq < 64; sq++) {
-        if (!g->pos.sq[sq]) continue;
+    if (live && g->sel >= 0) {
         float x, y;
-        sq_to_screen(sq, g->flipped, &x, &y);
-        draw_piece(x + 15, y + 15, g->pos.sq[sq]);
+        sq_xy(g->sel, g->flipped, 0, 0, SQS, &x, &y);
+        ui_rect(x, y, SQS, SQS, RGBA(0x14, 0x55, 0x1E, 0x80));
     }
-    if (g->sel >= 0) {
-        for (int i = 0; i < g->nlegal; i++) {
-            if (g->legal[i].from != g->sel) continue;
-            float x, y;
-            sq_to_screen(g->legal[i].to, g->flipped, &x, &y);
-            if (g->pos.sq[g->legal[i].to]) outline(x, y, SQS, SQS, 3, C_DOT);
-            else C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 5, C_DOT);
+    if (in_check(p, p->side)) {
+        int k = king_square(p, p->side);
+        float x, y;
+        sq_xy(k, g->flipped, 0, 0, SQS, &x, &y);
+        C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 15, RGBA(0xE0, 0x30, 0x30, 0x70));
+        C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 10, RGBA(0xF0, 0x40, 0x40, 0x70));
+    }
+    int dragging = live && g->drag.active && g->drag.moved;
+    if (dragging) {
+        int hs = -1;
+        if (g->drag.x < 240) {
+            int sf = (int)g->drag.x / SQS, sr = (int)g->drag.y / SQS;
+            if (sf > 7) sf = 7;
+            if (sr > 7) sr = 7;
+            hs = SQ(g->flipped ? 7 - sf : sf, g->flipped ? sr : 7 - sr);
         }
-    }
-    if (g->cursor_visible) {
-        float x, y;
-        sq_to_screen(g->cursor, g->flipped, &x, &y);
-        outline(x, y, SQS, SQS, 2, C_BLUE);
+        if (hs >= 0) { float x, y; sq_xy(hs, g->flipped, 0, 0, SQS, &x, &y); ui_outline(x, y, SQS, SQS, 2, RGBA(0xFF, 0xFF, 0xFF, 0xB0)); }
     }
 
-    /* Side buttons */
-    int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
-    int confirming = now_ms() < g->confirm_until;
+    /* pieces */
+    float ap = 1;
+    if (g->anim.active) {
+        ap = (float)(now_ms() - g->anim.t0) / g->anim.dur;
+        if (ap >= 1) { ap = 1; g->anim.active = 0; }
+    }
+    int skip1 = g->anim.active ? g->anim.to : -1;
+    int skip2 = g->anim.active ? g->anim.to2 : -1;
+    if (dragging) skip1 = g->drag.from;
+    draw_position(p, 0, 0, SQS, g->flipped, skip1, skip2);
+
+    /* legal move hints */
+    if (live && g->sel >= 0 && S.legal_hints && game_my_turn()) {
+        for (int i = 0; i < g->nlegal; i++) {
+            if (g->legal[i].from != g->sel || (i > 0 && g->legal[i].to == g->legal[i - 1].to && g->legal[i].from == g->legal[i - 1].from)) continue;
+            float x, y;
+            sq_xy(g->legal[i].to, g->flipped, 0, 0, SQS, &x, &y);
+            if (p->sq[g->legal[i].to]) {
+                u32 c = RGBA(0x14, 0x55, 0x1E, 0x90);
+                ui_rect(x, y, 7, 3, c); ui_rect(x, y, 3, 7, c);
+                ui_rect(x + SQS - 7, y, 7, 3, c); ui_rect(x + SQS - 3, y, 3, 7, c);
+                ui_rect(x, y + SQS - 3, 7, 3, c); ui_rect(x, y + SQS - 7, 3, 7, c);
+                ui_rect(x + SQS - 7, y + SQS - 3, 7, 3, c); ui_rect(x + SQS - 3, y + SQS - 7, 3, 7, c);
+            } else {
+                C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 5, RGBA(0x14, 0x55, 0x1E, 0x90));
+            }
+        }
+    }
+
+    /* animated pieces (ease-out cubic) */
+    if (g->anim.active) {
+        float e = 1 - (1 - ap) * (1 - ap) * (1 - ap);
+        float fx, fy, tx, ty;
+        sq_xy(g->anim.from, g->flipped, 0, 0, SQS, &fx, &fy);
+        sq_xy(g->anim.to, g->flipped, 0, 0, SQS, &tx, &ty);
+        draw_piece(fx + (tx - fx) * e + 15, fy + (ty - fy) * e + 15, g->anim.pc, 1);
+        if (g->anim.from2 >= 0) {
+            sq_xy(g->anim.from2, g->flipped, 0, 0, SQS, &fx, &fy);
+            sq_xy(g->anim.to2, g->flipped, 0, 0, SQS, &tx, &ty);
+            draw_piece(fx + (tx - fx) * e + 15, fy + (ty - fy) * e + 15, g->anim.pc2, 1);
+        }
+    }
+
+    if (g->cursor_visible && live) {
+        float x, y;
+        sq_xy(g->cursor, g->flipped, 0, 0, SQS, &x, &y);
+        ui_outline(x, y, SQS, SQS, 2, C_BLUE);
+    }
+    if (dragging) {
+        float dx = g->drag.x, dy = g->drag.y - 10;
+        if (dx > 240) dx = 240;
+        draw_piece(dx, dy, p->sq[g->drag.from], 1.3f);
+    }
+    if (!live) {
+        ui_rect(0, 226, 240, 14, RGBA(0x36, 0x86, 0xD6, 0xC8));
+        ui_textf(120, 233, 0.38f, C_TEXT, AL_CENTER | AL_VCENTER, "Move %d / %d   " G_L " " G_R " step   tap to return", d, g->ply);
+    }
+
+    /* side panel */
+    ui_rect(240, 0, 80, 240, C_BG);
     int playing = !g->over && g->my_color >= 0 && g->loaded;
-    rect(240, 0, 80, 240, C_BG);
-    button(240, 0, 80, 60, opp_offers ? "Accept\ndraw" : "Offer\ndraw", playing ? (opp_offers ? C_BLUE : C_PANEL2) : C_PANEL, 0);
-    button(240, 60, 80, 60, confirming ? "Sure?" : (g->ply < 2 ? "Abort" : "Resign"), playing ? (confirming ? C_RED : C_PANEL2) : C_PANEL, 0);
-    button(240, 120, 80, 60, "Flip", C_PANEL2, 0);
-    button(240, 180, 80, 60, "Menu", C_PANEL2, 0);
+    int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
+    if (g->over) {
+        ui_button(243, 3, 76, 56, "Again", A.last_action >= 0 && g->my_color >= 0 ? BTN_PRIMARY : BTN_DISABLED, 0);
+        ui_button(243, 62, 76, 56, "", BTN_DISABLED, 0);
+    } else {
+        ui_button(243, 3, 76, 56, opp_offers ? "Accept\ndraw" : "Draw", playing ? (opp_offers ? BTN_BLUE : BTN_NORMAL) : BTN_DISABLED, 0);
+        ui_button(243, 62, 76, 56, g->ply < 2 ? "Abort" : "Resign", playing ? BTN_NORMAL : BTN_DISABLED, 0);
+    }
+    if (live) ui_button(243, 121, 76, 56, "Flip", BTN_NORMAL, 0);
+    else ui_button(243, 121, 76, 56, "Live", BTN_BLUE, 0);
+    ui_button(243, 180, 76, 57, "Menu", BTN_GHOST, 0);
 
     if (g->promo_open) {
         static const int types[4] = {QUEEN, ROOK, BISHOP, KNIGHT};
-        rect(0, 0, 240, 240, C_SHADE);
-        text(120, 70, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, "Promote to:");
+        ui_rect(0, 0, 240, 240, C_SHADE);
+        ui_card(10, 70, 220, 100, C_SURFACE2);
+        ui_text(120, 86, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, "Promote to");
         for (int i = 0; i < 4; i++) {
-            float x = 12 + i * 56, y = 95;
-            rect(x, y, 48, 48, i == g->promo_choice ? C_ACCENT : C_PANEL2);
-            if (g_pieces) draw_piece_scaled(x + 24, y + 24, MKPIECE(g->my_color, types[i]), 1.5f);
-            else draw_piece(x + 24, y + 24, MKPIECE(g->my_color, types[i]));
+            float bx = 20 + i * 51, by = 100;
+            if (i == g->promo_choice) ui_ring(bx, by, 46, 56, 6, 2, C_TEXT, C_ACCENT);
+            else ui_rrect(bx, by, 46, 56, 6, C_SURFACE3);
+            draw_piece(bx + 23, by + 28, MKPIECE(g->my_color, types[i]), 1.4f);
         }
-        text(120, 165, 0.42f, C_DIM, AL_CENTER | AL_VCENTER, "B: cancel");
     }
 }
 
-static void game_square(int sq)
+static int touch_square(int px, int py)
+{
+    Game *g = &A.game;
+    int sf = px / SQS, sr = py / SQS;
+    if (sf > 7) sf = 7;
+    if (sr > 7) sr = 7;
+    if (sf < 0) sf = 0;
+    if (sr < 0) sr = 0;
+    return SQ(g->flipped ? 7 - sf : sf, g->flipped ? sr : 7 - sr);
+}
+
+/* Tries the move sel -> sq. Returns 1 when a move was sent or the promotion picker opened. */
+static int try_move(int sq, int dragged)
+{
+    Game *g = &A.game;
+    for (int i = 0; i < g->nlegal; i++) {
+        Move m = g->legal[i];
+        if (m.from != g->sel || m.to != sq) continue;
+        if (m.promo) { g->promo_open = 1; g->promo_choice = 0; g->promo_move = m; g->suppress_anim = dragged; return 1; }
+        send_move(m, dragged);
+        return 1;
+    }
+    return 0;
+}
+
+static void game_square_tap(int sq)
 {
     Game *g = &A.game;
     g->cursor = sq;
     if (!game_my_turn()) return;
     int pc = g->pos.sq[sq];
     int mine = pc && (int)PCOLOR(pc) == g->my_color;
-    if (g->sel < 0) { if (mine) g->sel = sq; return; }
+    if (g->sel < 0) { if (mine) { g->sel = sq; sound_play(SND_CLICK); } return; }
     if (sq == g->sel) { g->sel = -1; return; }
-    if (mine) { g->sel = sq; return; }
-    for (int i = 0; i < g->nlegal; i++) {
-        Move m = g->legal[i];
-        if (m.from != g->sel || m.to != sq) continue;
-        if (m.promo) { g->promo_open = 1; g->promo_choice = 0; g->promo_move = m; return; }
-        send_move(m);
-        return;
-    }
-    g->sel = -1;
+    if (mine) { g->sel = sq; sound_play(SND_CLICK); return; }
+    if (!try_move(sq, 0)) { g->sel = -1; sound_play(SND_ERROR); }
 }
 
 static void game_promote(int choice)
@@ -1579,54 +2194,49 @@ static void game_promote(int choice)
     Move m = g->promo_move;
     m.promo = (uint8_t)types[choice];
     g->promo_open = 0;
-    send_move(m);
+    send_move(m, g->suppress_anim);
 }
 
-static void game_draw_button(void)
+static void game_menu_button(void)
 {
-    Game *g = &A.game;
-    if (g->over || g->my_color < 0) return;
-    int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
-    game_action(REQ_DRAW, "draw/yes");
-    toast(opp_offers ? "Draw accepted" : "Draw offered");
+    if (game_is_live()) A.modal = MODAL_LEAVE;
+    else leave_game();
 }
 
-static void game_resign_button(void)
+static void input_game(u32 kd, u32 kh, u32 ku, const touchPosition *tp)
 {
     Game *g = &A.game;
-    if (g->over || g->my_color < 0) return;
-    if (now_ms() < g->confirm_until) {
-        g->confirm_until = 0;
-        if (g->ply < 2) game_action(REQ_ABORT, "abort");
-        else game_action(REQ_RESIGN, "resign");
-    } else {
-        g->confirm_until = now_ms() + 3000;
-    }
-}
+    static touchPosition last_tp;
+    if (kh & KEY_TOUCH) last_tp = *tp;
 
-static void input_game(u32 kd, const touchPosition *tp)
-{
-    Game *g = &A.game;
     if (g->promo_open) {
         if (kd & KEY_LEFT) g->promo_choice = (g->promo_choice + 3) % 4;
         if (kd & KEY_RIGHT) g->promo_choice = (g->promo_choice + 1) % 4;
         if (kd & KEY_A) game_promote(g->promo_choice);
         if (kd & KEY_B) { g->promo_open = 0; g->sel = -1; }
-        if (kd & KEY_TOUCH) {
+        if (kd & KEY_TOUCH)
             for (int i = 0; i < 4; i++)
-                if (hit(tp, 12 + i * 56, 95, 48, 48)) { game_promote(i); return; }
-        }
+                if (ui_hit(tp, 20 + i * 51, 100, 46, 56)) { game_promote(i); return; }
         return;
     }
-    if (kd & KEY_START) { leave_game(); return; }
+
+    if (kd & KEY_START) { game_menu_button(); return; }
     if (kd & KEY_SELECT) g->flipped ^= 1;
     if (kd & KEY_X) { open_incoming(); return; }
-    if (kd & KEY_B) g->sel = -1;
-    if ((kd & KEY_Y) && !g->over && g->my_color >= 0 && (g->my_color == WHITE ? g->bdraw : g->wdraw)) {
-        game_action(REQ_DRAW, "draw/no");
-        toast("Draw declined");
+    if (kd & KEY_B) { g->sel = -1; g->drag.active = 0; }
+
+    /* history browsing */
+    if (repeat_key(kd, kh, KEY_L)) view_step(-1);
+    if (repeat_key(kd, kh, KEY_R)) view_step(+1);
+    if (kd & KEY_Y) {
+        if (g->view_ply >= 0) view_live();
+        else if (!g->over && g->my_color >= 0 && (g->my_color == WHITE ? g->bdraw : g->wdraw)) {
+            game_action(REQ_DRAW, "draw/no");
+            toast("Draw declined");
+        }
     }
 
+    int live = g->view_ply < 0;
     int f = FILE_OF(g->cursor), r = RANK_OF(g->cursor);
     int dir = g->flipped ? -1 : 1;
     if (kd & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) {
@@ -1643,25 +2253,88 @@ static void input_game(u32 kd, const touchPosition *tp)
         }
         g->cursor_visible = 1;
     }
-    if ((kd & KEY_A) && g->cursor_visible) game_square(g->cursor);
+    if ((kd & KEY_A) && g->cursor_visible) { if (!live) view_live(); else game_square_tap(g->cursor); }
 
-    if (kd & KEY_TOUCH) {
-        if (tp->px < 240) {
-            g->cursor_visible = 0;
-            int sf = tp->px / SQS, sr = tp->py / SQS;
-            if (sf > 7) sf = 7;
-            if (sr > 7) sr = 7;
-            int file = g->flipped ? 7 - sf : sf;
-            int rank = g->flipped ? sr : 7 - sr;
-            game_square(SQ(file, rank));
-        } else {
-            int b = tp->py / 60;
-            if (b == 0) game_draw_button();
-            else if (b == 1) game_resign_button();
-            else if (b == 2) g->flipped ^= 1;
-            else leave_game();
-        }
+    /* touch: side panel */
+    if ((kd & KEY_TOUCH) && tp->px >= 240) {
+        int b = tp->py / 59;
+        int playing = !g->over && g->my_color >= 0 && g->loaded;
+        if (b == 0) {
+            if (g->over) { if (A.last_action >= 0 && g->my_color >= 0) play_again(); }
+            else if (playing) {
+                int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
+                game_action(REQ_DRAW, "draw/yes");
+                toast(opp_offers ? "Draw accepted" : "Draw offered");
+            }
+        } else if (b == 1) { if (playing) A.modal = MODAL_RESIGN; }
+        else if (b == 2) { if (live) g->flipped ^= 1; else view_live(); }
+        else game_menu_button();
+        return;
     }
+
+    /* touch: board */
+    if ((kd & KEY_TOUCH) && tp->px < 240) {
+        g->cursor_visible = 0;
+        if (!live) { view_live(); toast("Back to the current position"); return; }
+        int sq = touch_square(tp->px, tp->py);
+        g->cursor = sq;
+        if (!game_my_turn()) return;
+        int pc = g->pos.sq[sq];
+        int mine = pc && (int)PCOLOR(pc) == g->my_color;
+        if (mine && S.drag) {
+            g->drag.active = 1;
+            g->drag.from = sq;
+            g->drag.moved = 0;
+            g->drag.was_selected = (g->sel == sq);
+            g->drag.sx = g->drag.x = tp->px;
+            g->drag.sy = g->drag.y = tp->py;
+            if (g->sel != sq) sound_play(SND_CLICK);
+            g->sel = sq;
+        } else {
+            game_square_tap(sq);
+        }
+        return;
+    }
+    if (g->drag.active && (kh & KEY_TOUCH)) {
+        g->drag.x = tp->px;
+        g->drag.y = tp->py;
+        float dx = g->drag.x - g->drag.sx, dy = g->drag.y - g->drag.sy;
+        if (dx * dx + dy * dy > 36) g->drag.moved = 1;
+    }
+    if (g->drag.active && (ku & KEY_TOUCH)) {
+        g->drag.active = 0;
+        if (!game_my_turn()) return;
+        if (!g->drag.moved) {
+            if (g->drag.was_selected) g->sel = -1; /* second tap on the same piece deselects */
+            return;
+        }
+        if (last_tp.px >= 240) { g->sel = -1; return; }
+        int target = touch_square(last_tp.px, last_tp.py);
+        if (target == g->drag.from) return;
+        if (!try_move(target, 1)) { g->sel = -1; sound_play(SND_ERROR); }
+    }
+}
+
+/* Per-frame game upkeep: low-time warnings, sleep policy, connection keep-alive. */
+static void game_tick(void)
+{
+    Game *g = &A.game;
+    int live = A.state == ST_GAME && g->id[0] && game_is_live();
+
+    if (live && !g->corr && g->pos.side == g->my_color && g->ply >= 2) {
+        long t = clock_ms(g->my_color);
+        if (t < 20000 && !(g->lowtime_flags & 1)) { g->lowtime_flags |= 1; sound_play(SND_LOWTIME); }
+        if (t < 10000 && !(g->lowtime_flags & 2)) { g->lowtime_flags |= 2; sound_play(SND_LOWTIME); }
+        if (t > 22000) g->lowtime_flags = 0;
+    }
+
+    int block_sleep = live && !g->corr && S.keep_awake;
+    if (block_sleep != A.sleep_blocked) {
+        aptSetSleepAllowed(!block_sleep);
+        A.sleep_blocked = block_sleep;
+        applog("sleep %s", block_sleep ? "blocked (live game)" : "allowed");
+    }
+    net_keepalive(live);
 }
 
 /* ======================================================================== */
@@ -1678,18 +2351,22 @@ int main(void)
     C2D_Prepare();
     C3D_RenderTarget *top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     C3D_RenderTarget *bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
-    g_tb = C2D_TextBufNew(8192);
+    ui_init();
+
     applog_open();
     applog("lichess3ds starting");
-    g_pieces = C2D_SpriteSheetLoad("romfs:/gfx/pieces.t3x");
-    g_splash = C2D_SpriteSheetLoad("romfs:/gfx/splash.t3x");
-    applog("pieces: %s, splash: %s", g_pieces ? "ok" : "missing", g_splash ? "ok" : "missing");
-    g_splash_until = g_splash ? osGetTime() + 2000 : 0;
-
     memset(&A, 0, sizeof A);
-    A.tc_sel = 0;
-    A.level_sel = 2;
+    A.last_action = -1;
     A.game.sel = -1;
+    A.game.view_ply = -1;
+    settings_load();
+    discover_piece_sets();
+    load_piece_set(S.piece_set);
+    g_splash = C2D_SpriteSheetLoad("romfs:/gfx/splash.t3x");
+    g_splash_until = g_splash ? osGetTime() + 1800 : 0;
+    int snd = sound_init();
+    sound_set(S.sound, S.volume);
+    applog("sets: %d, splash: %s, sound: %s", g_nsets, g_splash ? "ok" : "missing", snd ? "ok" : "unavailable (no dspfirm.cdc?)");
 
     int nerr = net_init();
     applog("net_init: %d", nerr);
@@ -1699,28 +2376,33 @@ int main(void)
 
     while (aptMainLoop() && !A.quit) {
         hidScanInput();
-        u32 kd = hidKeysDown();
+        u32 kd = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         touchPosition tp;
         hidTouchRead(&tp);
 
         if (!nerr) process_net();
 
-        /* Splash: shown for 2 s at launch (skippable), unless loading continues behind it. */
         int splash = g_splash_until && now_ms() < g_splash_until;
         if (splash && (kd & (KEY_TOUCH | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_START))) { g_splash_until = 0; splash = 0; kd = 0; }
         if (splash) kd = 0;
 
-        switch (A.state) {
-        case ST_TOKEN: input_token(kd, &tp); break;
-        case ST_LOADING: input_loading(kd, &tp); break;
-        case ST_MENU: input_menu(kd, &tp); break;
-        case ST_SETUP: input_setup(kd, &tp); break;
-        case ST_WAITING: input_waiting(kd, &tp); break;
-        case ST_MYGAMES: input_mygames(kd, &tp); break;
-        case ST_INCOMING: input_incoming(kd, &tp); break;
-        case ST_GAME: input_game(kd, &tp); break;
+        if (A.modal != MODAL_NONE) {
+            input_modal(kd, &tp);
+        } else {
+            switch (A.state) {
+            case ST_TOKEN: input_token(kd, &tp); break;
+            case ST_LOADING: input_loading(kd, &tp); break;
+            case ST_MENU: input_menu(kd, kh, &tp); break;
+            case ST_SETUP: input_setup(kd, kh, &tp); break;
+            case ST_WAITING: input_waiting(kd, &tp); break;
+            case ST_MYGAMES: input_mygames(kd, kh, &tp); break;
+            case ST_INCOMING: input_incoming(kd, &tp); break;
+            case ST_SETTINGS: input_settings(kd, kh, &tp); break;
+            case ST_GAME: input_game(kd, kh, ku, &tp); break;
+            }
         }
         if (A.quit) break;
+        if (!nerr) game_tick();
 
         C2D_TextBufClear(g_tb);
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
@@ -1728,10 +2410,11 @@ int main(void)
         C2D_TargetClear(top, C_BG);
         C2D_SceneBegin(top);
         if (splash) {
-            top_splash();
+            top_splash("Unofficial client for lichess.org");
             C2D_TargetClear(bot, C_BG);
             C2D_SceneBegin(bot);
-            bottom_splash();
+            bottom_pattern();
+            ui_text(160, 120, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "Tap or press any button");
             C3D_FrameEnd(0);
             continue;
         }
@@ -1743,9 +2426,11 @@ int main(void)
         case ST_WAITING: top_waiting(); break;
         case ST_MYGAMES: top_mygames(); break;
         case ST_INCOMING: top_incoming(); break;
+        case ST_SETTINGS: top_settings(); break;
         case ST_GAME: top_game(); break;
         }
-        if (A.state != ST_GAME) draw_toast();
+        if (A.state != ST_GAME) draw_toast(186);
+        if (A.modal != MODAL_NONE) ui_rect(0, 0, 400, 240, C_SHADE);
 
         C2D_TargetClear(bot, C_BG);
         C2D_SceneBegin(bot);
@@ -1757,15 +2442,20 @@ int main(void)
         case ST_WAITING: bottom_waiting(); break;
         case ST_MYGAMES: bottom_mygames(); break;
         case ST_INCOMING: bottom_incoming(); break;
+        case ST_SETTINGS: bottom_settings(); break;
         case ST_GAME: bottom_game(); break;
         }
+        if (A.modal != MODAL_NONE) draw_modal_bottom();
 
         C3D_FrameEnd(0);
     }
 
     applog("exiting");
+    if (A.sleep_blocked) aptSetSleepAllowed(true);
+    settings_save();
     if (!nerr) net_exit();
-    C2D_TextBufDelete(g_tb);
+    sound_exit();
+    ui_exit();
     if (g_pieces) C2D_SpriteSheetFree(g_pieces);
     if (g_splash) C2D_SpriteSheetFree(g_splash);
     applog_close();

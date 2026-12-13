@@ -8,11 +8,19 @@ An unofficial [Lichess](https://lichess.org) client for the Nintendo 3DS, writte
 
 - **Play online**: seek a rapid, classical or correspondence opponent in the lobby
 - **Challenge a friend** by username (blitz allowed for direct challenges)
-- **Play Stockfish**, levels 1-8
-- **My games**: resume ongoing games, including correspondence
+- **Play Stockfish**, levels 1-8, and **Again** to start another game with the same settings
+- **My games**: resume ongoing games, including correspondence; the menu shows how many wait for you
 - **Incoming challenges**: accept or decline from anywhere (press X)
-- Touch or D-pad moves, legal-move hints, promotion picker, clocks, SAN move list,
-  draw offers, resign/abort, board flip, automatic reconnect
+- **Moves** by dragging pieces, tapping piece then square, or D-pad + A; smooth piece animation
+- **Move history**: step back and forward through the game with L / R, jump back to the live position
+  with Y; the move you're looking at is highlighted in the move list
+- **Sounds** for moves, captures, checks, game start/end, low time and challenges (synthesized in-app)
+- **Settings**: 8 piece sets, 7 board themes, sound and volume, animation speed, move hints,
+  coordinates, drag on/off, keep-awake during live games
+- Clocks, captured pieces and material balance, draw offers, resign/abort with confirmation,
+  board flip, automatic reconnect
+- **Safety nets**: leaving a live game, resigning, quitting and accepting a challenge mid-game all ask
+  first; during live games the app keeps running with the lid closed (setting) so you don't drop out
 
 ## Lichess rules for third-party clients
 
@@ -22,11 +30,12 @@ the AI. Bullet isn't possible. Engine help is forbidden, as on the website.
 
 ## Requirements
 
-- A 3DS / 2DS / New 3DS with custom firmware (Luma3DS) and the Homebrew Launcher
+- A 3DS / 2DS / New 3DS with custom firmware (Luma3DS)
 - Wi-Fi
 - A Lichess **personal API token** with these scopes:
   `board:play`, `challenge:read`, `challenge:write`.
   Create it at <https://lichess.org/account/oauth/token>.
+- For sound: `SD:/3ds/dspfirm.cdc`, created once by running the DSP1 homebrew (most CFW setups have it)
 
 ## Install
 
@@ -36,7 +45,8 @@ Remote Install → Scan QR Code and scan:
 ![QR code for the latest lichess3ds.cia](https://github.com/voxain/lichess3ds/releases/latest/download/lichess3ds-qr.png)
 
 It always points at the newest build:
-`https://github.com/voxain/lichess3ds/releases/latest/download/lichess3ds.cia`
+`https://github.com/voxain/lichess3ds/releases/latest/download/lichess3ds.cia`.
+Scanning it again later updates the app in place; your token and settings stay on the SD card.
 
 **Homebrew Launcher instead:** download `lichess3ds.3dsx` from the
 [latest release](https://github.com/voxain/lichess3ds/releases/latest) and copy it to `SD:/3ds/`.
@@ -46,8 +56,6 @@ Then give the app your token. Either:
 - create `SD:/3ds/lichess3ds/token.txt` containing just the token, or
 - start the app and tap **Type token** (it saves the token to that file).
 
-Then launch **Lichess 3DS** from the Home Menu, or from the Homebrew Launcher.
-
 The token gives access to your account, so keep the SD card file private. You can revoke the token on
 the Lichess website at any time.
 
@@ -56,15 +64,25 @@ the Lichess website at any time.
 | Where | Input | Action |
 |---|---|---|
 | Menus | D-pad / touch, A, B | Navigate, select, back |
-| Setup rows | Left / Right, or tap `<` `>` | Change value |
-| Board | Tap piece, then target | Move |
+| Option rows | Left / Right, or tap `<` `>` | Change value |
+| Board | Drag a piece, or tap piece then square | Move |
 | Board | D-pad + A | Move with the cursor |
+| Board | L / R (hold to repeat) | Step back / forward through the moves |
+| Board | Y, tap the board, or **Live** | Return to the current position |
+| Board | Y (when offered) | Decline a draw offer |
 | Board | B | Deselect |
-| Board | SELECT / **Flip** | Flip board |
-| Board | **Offer draw** / **Accept draw**, Y | Offer or accept a draw / decline an offer |
-| Board | **Resign** (tap twice) | Resign, or abort before move 2 |
-| Board | START / **Menu** | Back to menu (the game keeps running on Lichess) |
+| Board | SELECT / **Flip** | Flip the board |
+| Board | **Draw** / **Accept draw** | Offer or accept a draw |
+| Board | **Resign** / **Abort** | Resign, or abort before move 2 (asks first) |
+| Board | START / **Menu** | Back to the menu (asks first during a live game) |
 | Anywhere | X | Incoming challenges |
+
+## Files on the SD card
+
+`SD:/3ds/lichess3ds/` holds `token.txt`, `settings.ini` and `log.txt`. The log is rewritten on every
+launch and records startup, network timings and errors, never the token. It's the first thing to look
+at when something goes wrong; each release also includes `lichess3ds-debug.elf` for mapping crash
+addresses to code.
 
 ## Building
 
@@ -76,9 +94,10 @@ To build locally, install [devkitPro](https://devkitpro.org/wiki/Getting_Started
 ```sh
 dkp-pacman -S 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib
 curl -o romfs/cacert.pem https://curl.se/ca/cacert.pem   # TLS root certificates
-sh tools/fetch_pieces.sh cburnett                         # needs rsvg-convert (librsvg2-bin)
+sh tools/fetch_pieces.sh                                  # piece sets; needs rsvg-convert (librsvg2-bin)
 python3 tools/render_art.py                               # icon, splash, banner art
-make
+make            # .3dsx
+make cia        # .cia (needs makerom)
 ```
 
 Host tests for the chess rules (perft) and JSON parser:
@@ -89,38 +108,52 @@ cc -O2 -Isource tests/test_host.c source/chess.c source/json.c -o test_host && .
 
 ## Layout
 
+- `source/main.c`: app state, Lichess API flows and screens
+- `source/ui.c`: drawing kit (cards, buttons, text, hint bars)
+- `source/net.c`: libcurl worker thread, NDJSON streams, TLS session sharing and keep-alive
+- `source/sound.c`: NDSP playback of sounds synthesized at startup
+- `source/settings.c`: `settings.ini`
 - `source/chess.c`: move generation, FEN/UCI/SAN (verified with standard perft positions)
 - `source/json.c`: small JSON parser
-- `source/net.c`: libcurl worker thread and NDJSON streams (one CPU core of their own on New 3DS)
-- `source/main.c`: app state, Lichess API flows and the citro2d UI
-- `gfx/pieces.t3s`, `tools/fetch_pieces.sh`: piece atlas definition and renderer
+- `tools/fetch_pieces.sh`, `tools/render_art.py`, `art/*.svg`: build-time artwork
 
-## Piece art
+## Piece sets and artwork
 
-At build time, `tools/fetch_pieces.sh` downloads a piece set from the
-[Lichess repository](https://github.com/lichess-org/lila/tree/master/public/piece) and renders each SVG
-at exactly 30x30 px (one board square). `tex3ds` packs the 12 sprites into a single small texture atlas,
-`romfs:/gfx/pieces.t3x`, that loads once at startup. If the atlas is missing, the app falls back to
-lettered discs.
+`tools/fetch_pieces.sh` downloads piece sets from the
+[Lichess repository](https://github.com/lichess-org/lila/tree/master/public/piece) and renders each
+piece at exactly 30x30 px (one board square). Every set becomes one small texture atlas,
+`romfs:/gfx/pieces_<set>.t3x`, and only the selected set is loaded.
 
-The default set is **cburnett** by Colin M.L. Burnett, licensed **GPLv2+**, so builds that include it
-should be distributed under a GPL-compatible license. To switch sets, pass a different name to the
-script (and the CI step). Sets with permissive licenses include `fantasy`, `spatial` and `celtic`
-(MIT, Maurizio Monge) and `rhosgfx` (CC0). See Lichess's
-[COPYING.md](https://github.com/lichess-org/lila/blob/master/COPYING.md) for every set's license.
+| Set | Author | License |
+|---|---|---|
+| cburnett (default) | Colin M.L. Burnett | GPLv2+ |
+| merida | Armando Hernandez Marroquin | GPLv2+ |
+| chessnut | Alexis Luengas | Apache 2.0 |
+| fantasy, celtic, spatial | Maurizio Monge | MIT |
+| rhosgfx | RhosGFX | CC0 1.0 |
+| kiwen-suwi | neverRare | CC BY 4.0 |
 
-## Artwork
+Because cburnett and merida are GPLv2+, builds that include them should be distributed under a
+GPL-compatible license. Licenses for every Lichess set are in
+[COPYING.md](https://github.com/lichess-org/lila/blob/master/COPYING.md); sets marked non-commercial
+(CC BY-NC-SA) are deliberately not included.
 
-The icon, splash screen and banner art in `art/*.svg` are composed from the same piece set and
-rendered at build time by `tools/render_art.py`. The app writes a diagnostic log to
-`SD:/3ds/lichess3ds/log.txt` on every launch (it never contains your token).
+The icon, splash screen and banner art in `art/*.svg` are composed from the cburnett pieces and
+rendered by `tools/render_art.py`. All sounds are synthesized in `source/sound.c`.
+
+## Latency
+
+Each move is an HTTPS request. Opening a new TLS connection costs about a second on 3DS hardware, so
+the app keeps its request connection warm during live games (a light request after 25 s of idle
+time), shares TLS sessions between connections so new ones can resume instead of doing a full
+handshake, and caches DNS. `log.txt` records the time of every request and whether it reused a
+connection.
 
 ## Known limitations
 
 - No Home Menu banner yet: the `.cia` has an icon, but the top screen stays blank when it's selected
-
 - Standard chess only (no Chess960 or other variants)
 - No chat input (incoming chat messages show briefly)
-- No "claim victory" button when the opponent leaves
+- No premoves, and no "claim victory" button when the opponent leaves
 
 Not affiliated with Lichess.

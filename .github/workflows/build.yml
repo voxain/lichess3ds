@@ -29,8 +29,8 @@ jobs:
           mkdir -p romfs
           curl -fsSL -o romfs/cacert.pem https://curl.se/ca/cacert.pem
 
-      - name: Render piece set
-        run: sh tools/fetch_pieces.sh cburnett
+      - name: Render piece sets
+        run: sh tools/fetch_pieces.sh
 
       - name: Render icon, splash and banner
         run: python3 tools/render_art.py
