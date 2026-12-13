@@ -61,6 +61,8 @@ jobs:
             romfs/
             cia/app.rsf
             cia/banner.png
+            icon.png
+            gfx/splash.png
 
   release:
     # Publishes a rolling release with an installable .cia and an FBI QR code.
@@ -101,12 +103,16 @@ jobs:
       - name: Home Menu banner (bannertool)
         continue-on-error: true
         run: |
-          url=$(gh api repos/Steveice10/bannertool/releases/latest --jq '.assets[].browser_download_url' | grep -i '\.zip$' | head -1)
-          echo "bannertool asset: $url"
+          gh api repos/Steveice10/bannertool/releases --jq '.[] | .tag_name + ": " + ([.assets[].name] | join(", "))'
           mkdir -p bt && cd bt
-          curl -fsSL -o bannertool.zip "$url"
-          unzip -o -q bannertool.zip
-          bin=$(find . -type f -name bannertool -path '*linux*' | grep -E 'x86_64|x64|amd64' | head -1)
+          for url in $(gh api repos/Steveice10/bannertool/releases --jq '.[0].assets[].browser_download_url'); do
+            curl -fsSL -O "$url"
+          done
+          for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z"; done
+          find . -type f | head -50
+          bin=$(find . -type f -iname 'bannertool*' ! -name '*.zip' ! -name '*.exe' | grep -iE 'linux' | grep -iE 'x86_64|x64|amd64' | head -1)
+          [ -n "$bin" ] || bin=$(find . -type f -iname 'bannertool*' ! -name '*.zip' ! -name '*.exe' | grep -iE 'linux' | head -1)
+          echo "bannertool binary: $bin"
           test -n "$bin" && chmod +x "$bin"
           cd ..
           python3 tools/make_chime.py pkg/cia/chime.wav
@@ -130,8 +136,11 @@ jobs:
 
       - name: Publish rolling release
         run: |
+          cp pkg/cia/banner.png out/preview-banner.png
+          cp pkg/icon.png out/preview-icon.png
+          cp pkg/gfx/splash.png out/preview-splash.png
           gh release delete latest-build --yes --cleanup-tag || true
-          gh release create latest-build out/lichess3ds.cia out/lichess3ds.3dsx out/lichess3ds-qr.png \
+          gh release create latest-build out/lichess3ds.cia out/lichess3ds.3dsx out/lichess3ds-qr.png out/preview-*.png \
             --title "Latest build ($(git rev-parse --short HEAD))" \
             --notes "Automatic build of $(git rev-parse HEAD).
 
