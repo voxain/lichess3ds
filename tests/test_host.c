@@ -55,6 +55,47 @@ int main(void)
     /* king-takes-rook castling input is normalised */
     san_line("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 e1h1", "e4 e5 Nf3 Nc6 Bc4 Bc5 O-O");
 
+    /* SAN parsing round trip and PGN tokens */
+    {
+        Position p;
+        pos_startpos(&p);
+        const char *line[] = {"e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Bxc6", "dxc6", "0-0", "Bg4", "h3", "h5!?", "hxg4", "hxg4", "Ne1", "Qh4", "d4", "Qh2#"};
+        int okc = 1;
+        for (size_t i = 0; i < sizeof line / sizeof line[0]; i++) {
+            Move m;
+            if (!parse_san(&p, line[i], &m)) { okc = 0; printf("  SAN fail at %s\n", line[i]); break; }
+            make_move(&p, m);
+        }
+        CHECK(okc, "parse_san line");
+        Move none;
+        CHECK(!parse_san(&p, "e4", &none), "no move after mate");
+        char fen[100];
+        pos_startpos(&p);
+        pos_to_fen(&p, fen, sizeof fen);
+        CHECK(!strcmp(fen, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"), "fen: %s", fen);
+        Position q;
+        pos_from_fen(&q, "4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        Move pm;
+        CHECK(parse_san(&q, "a8=Q+", &pm) && pm.promo == QUEEN, "promotion SAN");
+        CHECK(parse_san(&q, "a8Q", &pm) && pm.promo == QUEEN, "promotion SAN without =");
+    }
+    {
+        static char toks[256];
+        toks[0] = 0;
+        const char *pgn = "[Result \"*\"]\r\n[FEN \"3rb3/5pk1/2n1pn1p/rp3Pp1/6P1/1P2B2P/2R3BK/R3N3 w - - 0 1\"]\r\n\r\n1.Rxa5 Nxa5 {nice} 2.Bb6 (2.Bd2 Nc6) Rd1 $1 3.Bxa5 *";
+        struct { char *buf; } ud = { toks };
+        int collect(const char *san, void *u2) { strcat(((char **)u2)[0], san); strcat(((char **)u2)[0], " "); return 1; }
+        pgn_tokens(pgn, collect, &ud);
+        CHECK(!strcmp(toks, "Rxa5 Nxa5 Bb6 Rd1 Bxa5 "), "pgn tokens: '%s'", toks);
+    }
+    {
+        Position p;
+        pos_from_fen(&p, "8/8/4k3/8/8/2B5/8/4K3 w - - 0 1");
+        CHECK(is_insufficient_material(&p), "K+B v K insufficient");
+        pos_from_fen(&p, "8/8/4k3/8/8/2B5/8/4K2R w - - 0 1");
+        CHECK(!is_insufficient_material(&p), "rook is sufficient");
+    }
+
     /* JSON */
     const char *txt = "{\"type\":\"gameState\",\"moves\":\"e2e4 e7e5\",\"wtime\":600000,"
                       "\"wdraw\":false,\"n\":null,\"a\":[1,2,{\"x\":\"\\u00e9\\ud83d\\ude00\\\"q\"}]}";

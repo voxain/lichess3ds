@@ -47,6 +47,16 @@ void move_to_uci(Move m, char out[6]);
 /* SAN of a legal move m in position p (before the move is made). */
 void move_to_san(const Position *p, Move m, char out[12]);
 
+/* Parses a SAN move ("Nf3", "exd5", "O-O", "e8=Q+", annotations ignored) and checks it's legal. */
+bool parse_san(const Position *p, const char *san, Move *out);
+/* Writes the position as FEN (out needs ~90 bytes). */
+void pos_to_fen(const Position *p, char *out, int n);
+/* Game status helpers */
+int  is_insufficient_material(const Position *p);
+/* Splits PGN movetext into SAN tokens: skips tags, comments, variations, NAGs, move numbers and
+ * results. Calls cb for each SAN token; stops early when cb returns 0. */
+void pgn_tokens(const char *pgn, int (*cb)(const char *san, void *ud), void *ud);
+
 unsigned long long perft(const Position *p, int depth);
 
 #endif

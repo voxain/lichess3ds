@@ -135,10 +135,17 @@ static Thread spawn(ThreadFunc fn, void *arg)
 
 /* ---------- curl helpers ---------- */
 
-static struct curl_slist *make_headers(const char *accept)
+/* Paths starting with "https://" are full URLs (e.g. api.chess.com); everything else is a
+ * Lichess API path. The Lichess token is only ever sent to lichess.org. */
+static int is_lichess(const char *path)
+{
+    return strncmp(path, "http", 4) != 0 || strncmp(path, API_BASE "/", sizeof(API_BASE)) == 0;
+}
+
+static struct curl_slist *make_headers(const char *accept, const char *path)
 {
     struct curl_slist *h = NULL;
-    if (g_auth[0]) h = curl_slist_append(h, g_auth);
+    if (g_auth[0] && is_lichess(path)) h = curl_slist_append(h, g_auth);
     if (accept) h = curl_slist_append(h, accept);
     return h;
 }
@@ -147,7 +154,8 @@ static void setup_handle(CURL *c, const char *method, const char *path, const ch
                          struct curl_slist *hdrs)
 {
     char url[512];
-    snprintf(url, sizeof url, "%s%s", API_BASE, path);
+    if (!strncmp(path, "http", 4)) snprintf(url, sizeof url, "%s", path);
+    else snprintf(url, sizeof url, "%s%s", API_BASE, path);
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_USERAGENT, USER_AGENT);
     curl_easy_setopt(c, CURLOPT_CAINFO, CA_PATH);
@@ -211,7 +219,7 @@ static void worker_main(void *arg)
             g_worker_busy = 1;
             if (c) {
                 curl_easy_reset(c);
-                struct curl_slist *h = make_headers("Accept: application/json");
+                struct curl_slist *h = make_headers("Accept: application/json", j->path);
                 setup_handle(c, j->method, j->path, j->body, h);
                 curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_buf);
                 curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
@@ -323,7 +331,7 @@ static void stream_main(void *arg)
     char *err = NULL;
     CURL *c = curl_easy_init();
     if (c) {
-        struct curl_slist *h = make_headers("Accept: application/x-ndjson");
+        struct curl_slist *h = make_headers("Accept: application/x-ndjson", s->path);
         setup_handle(c, s->method, s->path, s->body, h);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, stream_write);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, s);

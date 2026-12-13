@@ -383,3 +383,130 @@ unsigned long long perft(const Position *p, int depth)
     }
     return total;
 }
+
+/* ---------- SAN / FEN / PGN helpers ---------- */
+
+static void san_core(const char *in, char *out, size_t n)
+{
+    /* drop check/mate marks and annotations; normalise 0-0 to O-O */
+    size_t k = 0;
+    for (const char *s = in; *s && k + 1 < n; s++) {
+        char c = *s;
+        if (c == '+' || c == '#' || c == '!' || c == '?') continue;
+        if (c == '0') c = 'O';
+        out[k++] = c;
+    }
+    out[k] = 0;
+    /* "e8Q" -> "e8=Q" */
+    if (k >= 3 && strchr("QRBN", out[k - 1]) && out[k - 2] >= '1' && out[k - 2] <= '8' && k + 1 < n) {
+        out[k + 1] = 0;
+        out[k] = out[k - 1];
+        out[k - 1] = '=';
+    }
+}
+
+bool parse_san(const Position *p, const char *san, Move *out)
+{
+    char want[16], have[16], tmp[12];
+    san_core(san, want, sizeof want);
+    if (!want[0]) return false;
+    Move list[MAX_MOVES];
+    int n = gen_legal(p, list);
+    for (int i = 0; i < n; i++) {
+        move_to_san(p, list[i], tmp);
+        san_core(tmp, have, sizeof have);
+        if (!strcmp(want, have)) { *out = list[i]; return true; }
+    }
+    /* Lenient fallback: over-disambiguated input such as "Ng1f3" */
+    size_t wl = strlen(want);
+    if (wl >= 4) {
+        for (int i = 0; i < n; i++) {
+            char u[6];
+            move_to_uci(list[i], u);
+            int pc = PTYPE(p->sq[list[i].from]);
+            static const char L[] = "  NBRQK";
+            if (pc != PAWN && want[0] == L[pc] && !strncmp(want + 1, u, 4)) { *out = list[i]; return true; }
+        }
+    }
+    return false;
+}
+
+void pos_to_fen(const Position *p, char *out, int n)
+{
+    static const char pcs[] = " PNBRQK  pnbrqk";
+    char buf[100];
+    int k = 0;
+    for (int r = 7; r >= 0; r--) {
+        int empty = 0;
+        for (int f = 0; f < 8; f++) {
+            int pc = p->sq[SQ(f, r)];
+            if (!pc) { empty++; continue; }
+            if (empty) { buf[k++] = (char)('0' + empty); empty = 0; }
+            buf[k++] = pcs[pc];
+        }
+        if (empty) buf[k++] = (char)('0' + empty);
+        if (r) buf[k++] = '/';
+    }
+    buf[k++] = ' ';
+    buf[k++] = p->side == WHITE ? 'w' : 'b';
+    buf[k++] = ' ';
+    if (!p->castle) buf[k++] = '-';
+    if (p->castle & 1) buf[k++] = 'K';
+    if (p->castle & 2) buf[k++] = 'Q';
+    if (p->castle & 4) buf[k++] = 'k';
+    if (p->castle & 8) buf[k++] = 'q';
+    buf[k++] = ' ';
+    if (p->ep >= 0) { buf[k++] = (char)('a' + FILE_OF(p->ep)); buf[k++] = (char)('1' + RANK_OF(p->ep)); }
+    else buf[k++] = '-';
+    buf[k] = 0;
+    snprintf(out, (size_t)n, "%s %d %d", buf, p->halfmove, p->fullmove);
+}
+
+int is_insufficient_material(const Position *p)
+{
+    int minors[2] = {0, 0}, bishops_sq_color[2] = {0, 0}, nb = 0;
+    for (int s = 0; s < 64; s++) {
+        int pc = p->sq[s];
+        if (!pc) continue;
+        int t = PTYPE(pc);
+        if (t == PAWN || t == ROOK || t == QUEEN) return 0;
+        if (t == KNIGHT || t == BISHOP) minors[PCOLOR(pc)]++;
+        if (t == BISHOP) { bishops_sq_color[(FILE_OF(s) + RANK_OF(s)) & 1]++; nb++; }
+    }
+    int total = minors[0] + minors[1];
+    if (total <= 1) return 1;                                 /* K v K, K+minor v K */
+    if (total == nb && (!bishops_sq_color[0] || !bishops_sq_color[1])) return 1; /* bishops on one colour */
+    return 0;
+}
+
+void pgn_tokens(const char *pgn, int (*cb)(const char *san, void *ud), void *ud)
+{
+    const char *s = pgn;
+    int depth = 0;
+    char tok[24];
+    while (*s) {
+        char c = *s;
+        if (c == '[' && depth == 0) { while (*s && *s != ']') s++; if (*s) s++; continue; }   /* tag pair */
+        if (c == '{') { while (*s && *s != '}') s++; if (*s) s++; continue; }                  /* comment */
+        if (c == ';') { while (*s && *s != '\n') s++; continue; }
+        if (c == '(') { depth++; s++; continue; }
+        if (c == ')') { if (depth) depth--; s++; continue; }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { s++; continue; }
+        int k = 0;
+        while (*s && !strchr(" \t\r\n(){};[", *s) && k < (int)sizeof tok - 1) tok[k++] = *s++;
+        while (*s && !strchr(" \t\r\n(){};[", *s)) s++;
+        tok[k] = 0;
+        if (depth || !k) continue;
+        if (tok[0] == '$') continue;                                                           /* NAG */
+        if (!strcmp(tok, "*") || !strcmp(tok, "1-0") || !strcmp(tok, "0-1") || !strcmp(tok, "1/2-1/2")) continue;
+        /* strip a leading move number: "12." "12..." or "12.Nf3" */
+        char *t = tok;
+        if (isdigit((unsigned char)*t)) {
+            char *q = t;
+            while (isdigit((unsigned char)*q)) q++;
+            if (*q == '.') { while (*q == '.') q++; t = q; }
+        }
+        if (!*t) continue;
+        if (!cb(t, ud)) return;
+    }
+}

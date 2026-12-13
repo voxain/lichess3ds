@@ -24,7 +24,9 @@ static void worker(void *arg)
 {
     (void)arg;
     u64 t0 = osGetTime();
-    sfcore_init(16);
+    bool is_new = false;
+    APT_CheckNew3DS(&is_new);
+    sfcore_init(is_new ? 16 : 8); /* hash MB: Old 3DS has much less memory */
     applog("engine: Stockfish 11 ready in %llu ms", (unsigned long long)(osGetTime() - t0));
     g_ready = 1;
     while (!g_quit) {
