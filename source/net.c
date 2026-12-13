@@ -482,7 +482,10 @@ int net_init(void)
 
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    g_prio = prio < 0x3F ? prio + 1 : 0x3F;
+    /* Network threads run at HIGHER priority than the UI: they sleep in socket waits almost all
+     * the time, but when data arrives they must not wait for the render loop to yield. At a lower
+     * priority a busy frame loop starved them, delaying moves and game updates by seconds. */
+    g_prio = prio > 0x19 ? prio - 1 : 0x18;
     g_core = -2; /* same core as the app: the safe default for both .3dsx and .cia */
 
     g_worker = spawn(worker_main, NULL);

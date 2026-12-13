@@ -37,7 +37,7 @@ enum { TAG_EVENTS = 0, TAG_GAME = 1, TAG_WAIT = 2 };
 /* Request tags */
 enum {
     REQ_ACCOUNT = 10, REQ_MOVE, REQ_RESIGN, REQ_ABORT, REQ_DRAW, REQ_CHALLENGE, REQ_AI,
-    REQ_PLAYING, REQ_ACCEPT, REQ_DECLINE, REQ_CANCEL, REQ_SEEK_CORR
+    REQ_PLAYING, REQ_ACCEPT, REQ_DECLINE, REQ_CANCEL, REQ_SEEK_CORR, REQ_TAKEBACK
 };
 
 typedef enum { ST_TOKEN, ST_LOADING, ST_MENU, ST_SETUP, ST_WAITING, ST_MYGAMES, ST_INCOMING, ST_SETTINGS, ST_GAME } State;
@@ -74,6 +74,9 @@ static const BoardTheme BOARD_THEMES[] = {
     {"Brown", 0xF0D9B5, 0xB58863}, {"Blue", 0xDEE3E6, 0x8CA2AD}, {"Green", 0xFFFFDD, 0x86A666},
     {"Purple", 0x9F90B0, 0x7D4A8D}, {"Slate", 0xDDE2E8, 0x6F8296}, {"Walnut", 0xE8C99B, 0x9A6B43},
     {"Ice", 0xE8F1F6, 0x9AB8CC},
+    /* darker boards */
+    {"Midnight", 0x8796AC, 0x3C4A62}, {"Charcoal", 0x9A9A9A, 0x4A4A4A}, {"Dark wood", 0xA88563, 0x5A3E2A},
+    {"Forest", 0x7FA06D, 0x3E5F3A}, {"Plum", 0x9D86A6, 0x543F63}, {"Obsidian", 0x6E6E7C, 0x32323C},
 };
 #define N_THEMES (int)(sizeof BOARD_THEMES / sizeof BOARD_THEMES[0])
 
@@ -114,7 +117,7 @@ typedef struct {
     u64 stamp;
     char status[20], winner[8], speed[16];
     int rated, corr, over;
-    int wdraw, bdraw;
+    int wdraw, bdraw, wtakeback, btakeback;
     int opp_gone;
     Move legal[MAX_MOVES];
     int nlegal;
@@ -661,6 +664,8 @@ static void game_rebuild(void)
         int i = g->ply - 1;
         sound_play(g->hist_cap[i] ? SND_CAPTURE : SND_MOVE);
         if (g->hist_check[i]) sound_play(SND_CHECK);
+    } else if (g->loaded && g->ply < g->sounded_ply) {
+        sound_play(SND_CLICK); /* takeback */
     }
     g->sounded_ply = g->ply;
 }
@@ -704,6 +709,8 @@ static void game_apply_state(const JNode *st)
     copy(g->winner, sizeof g->winner, json_str(st, "winner", ""));
     g->wdraw = json_bool(st, "wdraw", 0);
     g->bdraw = json_bool(st, "bdraw", 0);
+    g->wtakeback = json_bool(st, "wtakeback", 0);
+    g->btakeback = json_bool(st, "btakeback", 0);
     if (g->pending[0] && g->server_ply > g->pending_base) g->pending[0] = 0;
     g->over = strcmp(g->status, "started") && strcmp(g->status, "created");
     if (g->over) { g->sel = -1; g->promo_open = 0; g->pending[0] = 0; g->opp_gone = 0; g->drag.active = 0; }
@@ -960,7 +967,7 @@ static void handle_http(const Msg *m)
             game_rebuild();
         }
         break;
-    case REQ_RESIGN: case REQ_ABORT: case REQ_DRAW:
+    case REQ_RESIGN: case REQ_ABORT: case REQ_DRAW: case REQ_TAKEBACK:
         if (m->gen == A.game_seq && !ok) toast("%s", err);
         break;
     case REQ_AI:
@@ -1079,12 +1086,42 @@ static void process_net(void)
 
 static void draw_toast(float y)
 {
-    if (!A.toast[0] || now_ms() > A.toast_until) return;
+    u64 t = now_ms();
+    if (!A.toast[0] || t > A.toast_until) return;
+    float age = (float)(t - (A.toast_until - 3500)), left = (float)(A.toast_until - t);
+    float a = 1;
+    if (age < 140) a = age / 140;
+    if (left < 300) a = left / 300;
+    y += (1 - a) * 8; /* slides up as it appears */
     float w = ui_text_width(0.45f, A.toast) + 24;
     if (w > 390) w = 390;
-    ui_rrect(200 - w / 2 + 1, y + 2, w, 24, 12, C_SHADOW);
-    ui_rrect(200 - w / 2, y, w, 24, 12, C_SURFACE3);
-    ui_text_fit(200, y + 12, 0.45f, C_TEXT, AL_CENTER | AL_VCENTER, w - 16, A.toast);
+    ui_rrect(200 - w / 2, y, w, 24, 12, RGBA(0x42, 0x3E, 0x39, (u8)(245 * a)));
+    ui_text_fit(200, y + 12, 0.45f, RGBA(0xEE, 0xEC, 0xE8, (u8)(255 * a)), AL_CENTER | AL_VCENTER, w - 16, A.toast);
+}
+
+/* ---------- small animation helpers ---------- */
+
+static float g_hl_y = -1;              /* animated list highlight */
+static u64 g_trans_t;                  /* last screen change */
+static float g_ripple_x, g_ripple_y;
+static u64 g_ripple_t;
+
+static float tween(float cur, float target)
+{
+    if (cur < -0.5f) return target;
+    float d = target - cur;
+    if (d > -0.5f && d < 0.5f) return target;
+    return cur + d * 0.35f;
+}
+
+static float pulse(float speed) { return 0.5f + 0.5f * sinf(now_ms() * speed); }
+
+static void draw_ripple(void)
+{
+    u64 t = now_ms() - g_ripple_t;
+    if (!g_ripple_t || t > 260) return;
+    float p = t / 260.0f;
+    C2D_DrawCircleSolid(g_ripple_x, g_ripple_y, 0.5f, 6 + 20 * p, RGBA(0xFF, 0xFF, 0xFF, (u8)(70 * (1 - p))));
 }
 
 static void draw_piece(float cx, float cy, int pc, float scale)
@@ -1122,22 +1159,26 @@ static void draw_board_squares(float x0, float y0, float s, int flipped, int coo
         ui_rect(x, y, s, s, ((FILE_OF(sq) + RANK_OF(sq)) & 1) ? light : dark);
     }
     if (!coords) return;
-    float ts = 0.3f * s / 30;
+    float ts = 0.36f * s / 30, th = 12.0f * s / 30;
     for (int i = 0; i < 8; i++) {
-        /* labels take the opposite colour of the square they sit on, like on lichess */
+        /* labels take the colour of the opposite square, like on lichess */
         int bf = flipped ? 7 - i : i, br = flipped ? 7 : 0;      /* bottom row, screen column i */
         int lf = flipped ? 7 : 0, lr = flipped ? i : 7 - i;      /* left column, screen row i */
         char fl[2] = {(char)('a' + bf), 0};
         char rk[2] = {(char)('1' + lr), 0};
-        ui_text(x0 + i * s + s - 2, y0 + 8 * s - 1, ts, ((bf + br) & 1) ? dark : light, AL_RIGHT, fl);
-        ui_text(x0 + 2, y0 + i * s + 1, ts, ((lf + lr) & 1) ? dark : light, 0, rk);
+        u32 cf = ((bf + br) & 1) ? dark : light, cr = ((lf + lr) & 1) ? dark : light;
+        float fx = x0 + i * s + s - 2, fy = y0 + 8 * s - th;
+        ui_text(fx, fy, ts, cf, AL_RIGHT, fl);
+        ui_text(fx + 0.5f, fy, ts, cf, AL_RIGHT, fl);            /* faux bold for legibility */
+        ui_text(x0 + 2, y0 + i * s + 1, ts, cr, 0, rk);
+        ui_text(x0 + 2.5f, y0 + i * s + 1, ts, cr, 0, rk);
     }
 }
 
-static void draw_position(const Position *p, float x0, float y0, float s, int flipped, int skip1, int skip2)
+static void draw_position(const Position *p, float x0, float y0, float s, int flipped, int skip1, int skip2, int skip3)
 {
     for (int sq = 0; sq < 64; sq++) {
-        if (!p->sq[sq] || sq == skip1 || sq == skip2) continue;
+        if (!p->sq[sq] || sq == skip1 || sq == skip2 || sq == skip3) continue;
         float x, y;
         sq_xy(sq, flipped, x0, y0, s, &x, &y);
         draw_piece(x + s / 2, y + s / 2, p->sq[sq], s / 30.0f);
@@ -1344,22 +1385,31 @@ static void top_menu(void)
     ui_hintbar(G_DPAD " Select    " G_A " Open    " G_X " Challenges    START Quit");
 }
 
+static const int MENU_ICONS[] = {ICON_PLAY, ICON_FRIENDS, ICON_CPU, ICON_LIST, ICON_MAIL, ICON_GEAR, ICON_POWER};
+
 static void bottom_menu(void)
 {
+    float h = ROW_H - 4;
+    for (int i = 0; i < MI_COUNT; i++) ui_rrect(8, 4 + i * ROW_H, 304, h, 7, C_SURFACE);
+    g_hl_y = tween(g_hl_y, 4 + A.menu_sel * ROW_H);
+    ui_rrect(8, g_hl_y, 304, h, 7, C_SURFACE3);
+    ui_rrect(14, g_hl_y + 7, 3, h - 14, 1.5f, C_ACCENT);
     for (int i = 0; i < MI_COUNT; i++) {
-        float y = 4 + i * ROW_H;
+        float y = 4 + i * ROW_H, cy = y + h / 2;
         int sel = (i == A.menu_sel);
-        ui_rrect(9, y + 2, 302, ROW_H - 4, 7, C_SHADOW);
-        ui_rrect(8, y, 302, ROW_H - 4, 7, sel ? C_SURFACE3 : C_SURFACE);
-        if (sel) ui_rrect(8, y, 5, ROW_H - 4, 2, C_ACCENT);
-        ui_text(24, y + (ROW_H - 4) / 2, 0.5f, i == MI_EXIT ? C_DIM : C_TEXT, AL_VCENTER, MENU_LABELS[i]);
+        u32 bg = (sel && g_hl_y > y - 8 && g_hl_y < y + 8) ? C_SURFACE3 : C_SURFACE;
+        ui_icon(MENU_ICONS[i], 34, cy, 15, sel ? C_ACCENT2 : C_DIM, bg);
+        ui_text(54, cy, 0.5f, i == MI_EXIT ? C_DIM : C_TEXT, AL_VCENTER, MENU_LABELS[i]);
         char badge[8] = "";
         u32 bc = C_ACCENT;
         if (i == MI_GAMES && A.my_turn_count) snprintf(badge, sizeof badge, "%d", A.my_turn_count);
         if (i == MI_INCOMING && A.ninc) { snprintf(badge, sizeof badge, "%d", A.ninc); bc = C_BLUE; }
         if (badge[0]) {
-            C2D_DrawCircleSolid(290, y + (ROW_H - 4) / 2, 0.5f, 9, bc);
-            ui_text(290, y + (ROW_H - 4) / 2, 0.42f, C_TEXT, AL_CENTER | AL_VCENTER, badge);
+            float r = 9 + (i == MI_INCOMING ? 1.5f * pulse(0.008f) : 0);
+            C2D_DrawCircleSolid(292, cy, 0.5f, r, bc);
+            ui_text(292, cy, 0.42f, C_TEXT, AL_CENTER | AL_VCENTER, badge);
+        } else if (sel) {
+            ui_text(296, cy, 0.5f, C_DIM, AL_CENTER | AL_VCENTER, ">");
         }
     }
 }
@@ -1402,18 +1452,29 @@ static void input_menu(u32 kd, u32 kh, const touchPosition *tp)
 /* Generic option rows (setup + settings)                                    */
 /* ======================================================================== */
 
-static void draw_row(float y, const char *label, const char *value, int selected, int kind /*0 choice,1 action,2 text,3 primary*/)
+/* kind: 0 choice, 1 action, 2 text, 3 primary button */
+static void draw_row_bg(float y, int kind)
+{
+    if (kind != 3) ui_rrect(8, y, 304, ROW_H - 4, 7, C_SURFACE);
+}
+
+static void draw_row_highlight(int sel_index, int sel_kind)
+{
+    float target = 4 + sel_index * ROW_H;
+    g_hl_y = tween(g_hl_y, target);
+    if (sel_kind == 3) return; /* primary buttons show their own focus ring */
+    ui_ring(8, g_hl_y, 304, ROW_H - 4, 7, 2, C_ACCENT, C_SURFACE3);
+}
+
+static void draw_row(float y, const char *label, const char *value, int selected, int kind)
 {
     float h = ROW_H - 4;
-    if (kind == 3) { ui_button(8, y, 304, h + 2, label, BTN_PRIMARY, selected); return; }
-    ui_rrect(9, y + 2, 302, h, 7, C_SHADOW);
-    if (selected) ui_ring(8, y, 302, h, 7, 2, C_TEXT, C_SURFACE3);
-    else ui_rrect(8, y, 302, h, 7, C_SURFACE);
-    ui_text(20, y + h / 2, 0.48f, kind == 1 ? C_TEXT : C_DIM, AL_VCENTER, label);
+    if (kind == 3) { ui_button(8, y, 306, h + 2, label, BTN_PRIMARY, selected); return; }
+    ui_text(20, y + h / 2, 0.48f, kind == 1 || selected ? C_TEXT : C_DIM, AL_VCENTER, label);
     if (kind == 0 && value) {
-        ui_text(162, y + h / 2, 0.5f, C_FAINT, AL_CENTER | AL_VCENTER, "<");
+        ui_text(162, y + h / 2, 0.5f, selected ? C_DIM : C_FAINT, AL_CENTER | AL_VCENTER, "<");
         ui_text_fit(232, y + h / 2, 0.5f, C_TEXT, AL_CENTER | AL_VCENTER, 120, value);
-        ui_text(300, y + h / 2, 0.5f, C_FAINT, AL_CENTER | AL_VCENTER, ">");
+        ui_text(300, y + h / 2, 0.5f, selected ? C_DIM : C_FAINT, AL_CENTER | AL_VCENTER, ">");
     } else if (value) {
         ui_text_fit(300, y + h / 2, 0.48f, C_TEXT, AL_RIGHT | AL_VCENTER, 150, value);
     }
@@ -1505,6 +1566,8 @@ static void bottom_setup(void)
     int ntc, *tsel;
     const TimeCtl *tcs = setup_tc(&ntc, &tsel);
     char value[48];
+    for (int i = 0; i < n; i++) draw_row_bg(4 + i * ROW_H, rows[i] == ROW_START ? 3 : 0);
+    draw_row_highlight(A.row_sel, rows[A.row_sel] == ROW_START ? 3 : 0);
     for (int i = 0; i < n; i++) {
         float y = 4 + i * ROW_H;
         int sel = (i == A.row_sel);
@@ -1613,9 +1676,9 @@ static void draw_preview_board(float x0, float y0, float s)
     static Position demo;
     static int init;
     if (!init) { pos_from_fen(&demo, "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"); init = 1; }
-    ui_rrect(x0 - 3, y0 - 3, 8 * s + 6, 8 * s + 6, 4, C_SHADOW);
+    ui_rrect(x0 - 2, y0 - 2, 8 * s + 4, 8 * s + 4, 3, C_SURFACE3);
     draw_board_squares(x0, y0, s, 0, S.coords);
-    draw_position(&demo, x0, y0, s, 0, -1, -1);
+    draw_position(&demo, x0, y0, s, 0, -1, -1, -1);
 }
 
 static void top_settings(void)
@@ -1673,6 +1736,8 @@ static void bottom_settings(void)
     if (A.set_sel < A.set_scroll) A.set_scroll = A.set_sel;
     if (A.set_sel >= A.set_scroll + SET_VISIBLE) A.set_scroll = A.set_sel - SET_VISIBLE + 1;
     char v[48];
+    for (int i = 0; i < SET_VISIBLE && A.set_scroll + i < SR_COUNT; i++) draw_row_bg(4 + i * ROW_H, 0);
+    draw_row_highlight(A.set_sel - A.set_scroll, 0);
     for (int i = 0; i < SET_VISIBLE && A.set_scroll + i < SR_COUNT; i++) {
         int r = A.set_scroll + i;
         settings_value(r, v, sizeof v);
@@ -1770,9 +1835,8 @@ static void bottom_mygames(void)
         GameEntry *g = &A.games[first + i];
         float y = 4 + i * ROW_H;
         int sel = (first + i == A.games_sel);
-        ui_rrect(9, y + 2, 302, ROW_H - 4, 7, C_SHADOW);
-        if (sel) ui_ring(8, y, 302, ROW_H - 4, 7, 2, C_TEXT, C_SURFACE3);
-        else ui_rrect(8, y, 302, ROW_H - 4, 7, C_SURFACE);
+        if (sel) ui_ring(8, y, 304, ROW_H - 4, 7, 2, C_ACCENT, C_SURFACE3);
+        else ui_rrect(8, y, 304, ROW_H - 4, 7, C_SURFACE);
         C2D_DrawCircleSolid(22, y + (ROW_H - 4) / 2, 0.5f, 4, g->my_turn ? C_ACCENT : C_FAINT);
         ui_text_fit(34, y + (ROW_H - 4) / 2, 0.48f, C_TEXT, AL_VCENTER, 260, g->opp);
     }
@@ -1894,7 +1958,7 @@ static void draw_player_card(float y, int color)
     Game *g = &A.game;
     int to_move = !g->over && g->pos.side == color && g->loaded;
     ui_card(4, y, 392, 40, C_SURFACE);
-    if (to_move) ui_rrect(4, y, 5, 40, 2, C_ACCENT);
+    if (to_move) ui_rrect(9, y + 9, 3, 22, 1.5f, C_ACCENT);
     C2D_DrawCircleSolid(22, y + 20, 0.5f, 8, color == WHITE ? RGBA(0x30, 0x30, 0x30, 0xFF) : RGBA(0xBB, 0xBB, 0xBB, 0xFF));
     C2D_DrawCircleSolid(22, y + 20, 0.5f, 6.5f, color == WHITE ? RGBA(0xF4, 0xF4, 0xF4, 0xFF) : RGBA(0x22, 0x22, 0x22, 0xFF));
     ui_text_fit(36, y + 4, 0.5f, C_TEXT, 0, 250, color == WHITE ? g->wname : g->bname);
@@ -1910,7 +1974,11 @@ static void draw_player_card(float y, int color)
     char clk[16];
     long ms = clock_ms(color);
     fmt_clock(ms, clk, sizeof clk);
-    u32 bg = to_move ? (ms < 20000 ? C_RED : C_ACCENT) : C_SURFACE2;
+    u32 bg = to_move ? C_ACCENT : C_SURFACE2;
+    if (to_move && ms < 20000) {
+        float k = 0.7f + 0.3f * pulse(ms < 10000 ? 0.02f : 0.01f);
+        bg = RGBA((u8)(0xCC * k), (u8)(0x3B * k), (u8)(0x3B * k), 0xFF);
+    }
     ui_rrect(300, y + 5, 90, 30, 6, bg);
     ui_text(345, y + 20, 0.68f, to_move ? C_TEXT : C_DIM, AL_CENTER | AL_VCENTER, clk);
 }
@@ -1974,10 +2042,18 @@ static void top_game(void)
         int mine = game_my_turn();
         ui_text(x, y, 0.6f, mine ? C_ACCENT2 : C_DIM, 0, g->pending[0] ? "Move sent" : mine ? "Your turn" : "Opponent's turn");
         y += 28;
-        if (in_check(&g->pos, g->pos.side)) { ui_chip(x, y, "Check!", C_RED, C_TEXT); y += 22; }
+        if (in_check(&g->pos, g->pos.side)) {
+            float k = 0.75f + 0.25f * pulse(0.012f);
+            ui_chip(x, y, "Check!", RGBA((u8)(0xCC * k), (u8)(0x3B * k), (u8)(0x3B * k), 0xFF), C_TEXT);
+            y += 22;
+        }
         int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
         int i_offered = g->my_color == WHITE ? g->wdraw : g->bdraw;
-        if (opp_offers) { ui_text(x, y, 0.45f, C_BLUE, 0, "Draw offered"); ui_text(x, y + 16, 0.4f, C_DIM, 0, "Draw: accept   " G_Y ": decline"); y += 36; }
+        int opp_tb = g->my_color == WHITE ? g->btakeback : g->wtakeback;
+        int i_tb = g->my_color == WHITE ? g->wtakeback : g->btakeback;
+        if (opp_offers) { ui_text(x, y, 0.45f, C_BLUE, 0, "Draw offered"); ui_text(x, y + 16, 0.4f, C_DIM, 0, "\xc2\xbd accepts   " G_Y " declines"); y += 36; }
+        if (opp_tb) { ui_text(x, y, 0.45f, C_BLUE, 0, "Takeback requested"); ui_text(x, y + 16, 0.4f, C_DIM, 0, "Undo accepts   " G_Y " declines"); y += 36; }
+        else if (i_tb) { ui_text(x, y, 0.42f, C_DIM, 0, "Takeback requested..."); y += 18; }
         else if (i_offered) { ui_text(x, y, 0.42f, C_DIM, 0, "You offered a draw"); y += 18; }
         if (g->opp_gone) { ui_text(x, y, 0.42f, C_AMBER, 0, "Opponent left the game"); y += 18; }
     }
@@ -1992,6 +2068,21 @@ static void top_game(void)
         ui_text(x, 172, 0.4f, C_FAINT, 0, info);
     }
     draw_toast(160);
+}
+
+/* Side panel grid: two 38x44 columns, five rows. */
+#define PX0 241
+#define PX1 281
+#define PW 38
+#define PH 44
+#define PY(r) (2 + (r) * 47.6f)
+
+static int panel_cell(int px, int py)
+{
+    int col = px >= PX1 ? 1 : 0, row = (int)((py - 2) / 47.6f);
+    if (row < 0) row = 0;
+    if (row > 4) row = 4;
+    return row * 2 + col; /* 0 prev, 1 next, 2 live, 3 flip, 4 draw/again, 5 undo/again, 6-7 resign, 8-9 menu */
 }
 
 static void start_anim_if_needed(void)
@@ -2047,8 +2138,9 @@ static void bottom_game(void)
         int k = king_square(p, p->side);
         float x, y;
         sq_xy(k, g->flipped, 0, 0, SQS, &x, &y);
-        C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 15, RGBA(0xE0, 0x30, 0x30, 0x70));
-        C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 10, RGBA(0xF0, 0x40, 0x40, 0x70));
+        float pk = pulse(0.01f);
+        C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 13 + 2 * pk, RGBA(0xE0, 0x30, 0x30, 0x70));
+        C2D_DrawCircleSolid(x + 15, y + 15, 0.5f, 9 + pk, RGBA(0xF0, 0x40, 0x40, 0x70));
     }
     int dragging = live && g->drag.active && g->drag.moved;
     if (dragging) {
@@ -2070,8 +2162,9 @@ static void bottom_game(void)
     }
     int skip1 = g->anim.active ? g->anim.to : -1;
     int skip2 = g->anim.active ? g->anim.to2 : -1;
+    int lifted = (live && g->sel >= 0 && !dragging && !g->anim.active && p->sq[g->sel]) ? g->sel : -1;
     if (dragging) skip1 = g->drag.from;
-    draw_position(p, 0, 0, SQS, g->flipped, skip1, skip2);
+    draw_position(p, 0, 0, SQS, g->flipped, skip1, skip2, lifted);
 
     /* legal move hints */
     if (live && g->sel >= 0 && S.legal_hints && game_my_turn()) {
@@ -2105,6 +2198,12 @@ static void bottom_game(void)
         }
     }
 
+    if (lifted >= 0) {
+        float x, y;
+        sq_xy(lifted, g->flipped, 0, 0, SQS, &x, &y);
+        draw_piece(x + 15, y + 13, p->sq[lifted], 1.12f); /* selected piece lifts slightly */
+    }
+
     if (g->cursor_visible && live) {
         float x, y;
         sq_xy(g->cursor, g->flipped, 0, 0, SQS, &x, &y);
@@ -2116,24 +2215,29 @@ static void bottom_game(void)
         draw_piece(dx, dy, p->sq[g->drag.from], 1.3f);
     }
     if (!live) {
-        ui_rect(0, 226, 240, 14, RGBA(0x36, 0x86, 0xD6, 0xC8));
-        ui_textf(120, 233, 0.38f, C_TEXT, AL_CENTER | AL_VCENTER, "Move %d / %d   " G_L " " G_R " step   tap to return", d, g->ply);
+        ui_rect(0, 0, 240, 15, RGBA(0x36, 0x86, 0xD6, 0xD8));
+        ui_textf(120, 7.5f, 0.38f, C_TEXT, AL_CENTER | AL_VCENTER, "Move %d / %d   " G_L G_R " step   tap board: live", d, g->ply);
     }
 
-    /* side panel */
+    /* side panel: 2-column grid of icon buttons */
     ui_rect(240, 0, 80, 240, C_BG);
     int playing = !g->over && g->my_color >= 0 && g->loaded;
     int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
+    int opp_tb = g->my_color == WHITE ? g->btakeback : g->wtakeback;
+    ui_icon_button(PX0, PY(0), PW, PH, ICON_PREV, NULL, d > 0 ? BTN_NORMAL : BTN_DISABLED, 0);
+    ui_icon_button(PX1, PY(0), PW, PH, ICON_NEXT, NULL, d < g->ply ? BTN_NORMAL : BTN_DISABLED, 0);
+    ui_icon_button(PX0, PY(1), PW, PH, ICON_LIVE, NULL, live ? BTN_DISABLED : BTN_BLUE, 0);
+    ui_icon_button(PX1, PY(1), PW, PH, ICON_FLIP, NULL, BTN_NORMAL, 0);
     if (g->over) {
-        ui_button(243, 3, 76, 56, "Again", A.last_action >= 0 && g->my_color >= 0 ? BTN_PRIMARY : BTN_DISABLED, 0);
-        ui_button(243, 62, 76, 56, "", BTN_DISABLED, 0);
+        int again = A.last_action >= 0 && g->my_color >= 0;
+        ui_icon_button(PX0, PY(2), PW * 2 + 2, PH, ICON_AGAIN, "Again", again ? BTN_PRIMARY : BTN_DISABLED, 0);
+        ui_icon_button(PX0, PY(3), PW * 2 + 2, PH, ICON_TROPHY, "Result", BTN_DISABLED, 0);
     } else {
-        ui_button(243, 3, 76, 56, opp_offers ? "Accept\ndraw" : "Draw", playing ? (opp_offers ? BTN_BLUE : BTN_NORMAL) : BTN_DISABLED, 0);
-        ui_button(243, 62, 76, 56, g->ply < 2 ? "Abort" : "Resign", playing ? BTN_NORMAL : BTN_DISABLED, 0);
+        ui_icon_button(PX0, PY(2), PW, PH, ICON_DRAW, NULL, playing ? (opp_offers ? BTN_BLUE : BTN_NORMAL) : BTN_DISABLED, 0);
+        ui_icon_button(PX1, PY(2), PW, PH, ICON_UNDO, NULL, playing && g->ply > 0 ? (opp_tb ? BTN_BLUE : BTN_NORMAL) : BTN_DISABLED, 0);
+        ui_icon_button(PX0, PY(3), PW * 2 + 2, PH, ICON_FLAG, g->ply < 2 ? "Abort" : "Resign", playing ? BTN_NORMAL : BTN_DISABLED, 0);
     }
-    if (live) ui_button(243, 121, 76, 56, "Flip", BTN_NORMAL, 0);
-    else ui_button(243, 121, 76, 56, "Live", BTN_BLUE, 0);
-    ui_button(243, 180, 76, 57, "Menu", BTN_GHOST, 0);
+    ui_icon_button(PX0, PY(4), PW * 2 + 2, PH, ICON_HOME, "Menu", BTN_GHOST, 0);
 
     if (g->promo_open) {
         static const int types[4] = {QUEEN, ROOK, BISHOP, KNIGHT};
@@ -2233,6 +2337,9 @@ static void input_game(u32 kd, u32 kh, u32 ku, const touchPosition *tp)
         else if (!g->over && g->my_color >= 0 && (g->my_color == WHITE ? g->bdraw : g->wdraw)) {
             game_action(REQ_DRAW, "draw/no");
             toast("Draw declined");
+        } else if (!g->over && g->my_color >= 0 && (g->my_color == WHITE ? g->btakeback : g->wtakeback)) {
+            game_action(REQ_TAKEBACK, "takeback/no");
+            toast("Takeback declined");
         }
     }
 
@@ -2257,18 +2364,28 @@ static void input_game(u32 kd, u32 kh, u32 ku, const touchPosition *tp)
 
     /* touch: side panel */
     if ((kd & KEY_TOUCH) && tp->px >= 240) {
-        int b = tp->py / 59;
+        int cell = panel_cell(tp->px, tp->py);
         int playing = !g->over && g->my_color >= 0 && g->loaded;
-        if (b == 0) {
+        switch (cell) {
+        case 0: view_step(-1); break;
+        case 1: view_step(+1); break;
+        case 2: view_live(); break;
+        case 3: g->flipped ^= 1; sound_play(SND_CLICK); break;
+        case 4: case 5:
             if (g->over) { if (A.last_action >= 0 && g->my_color >= 0) play_again(); }
-            else if (playing) {
+            else if (playing && cell == 4) {
                 int opp_offers = g->my_color == WHITE ? g->bdraw : g->wdraw;
                 game_action(REQ_DRAW, "draw/yes");
                 toast(opp_offers ? "Draw accepted" : "Draw offered");
+            } else if (playing && cell == 5 && g->ply > 0) {
+                int opp_tb = g->my_color == WHITE ? g->btakeback : g->wtakeback;
+                game_action(REQ_TAKEBACK, "takeback/yes");
+                toast(opp_tb ? "Takeback accepted" : "Takeback requested");
             }
-        } else if (b == 1) { if (playing) A.modal = MODAL_RESIGN; }
-        else if (b == 2) { if (live) g->flipped ^= 1; else view_live(); }
-        else game_menu_button();
+            break;
+        case 6: case 7: if (playing) A.modal = MODAL_RESIGN; break;
+        default: game_menu_button(); break;
+        }
         return;
     }
 
@@ -2374,6 +2491,10 @@ int main(void)
     else if (load_token()) start_loading();
     else A.state = ST_TOKEN;
 
+    State shown_state = A.state;
+    u64 perf_t = osGetTime();
+    float perf_cpu = 0, perf_gpu = 0;
+    int perf_n = 0;
     while (aptMainLoop() && !A.quit) {
         hidScanInput();
         u32 kd = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
@@ -2385,6 +2506,8 @@ int main(void)
         int splash = g_splash_until && now_ms() < g_splash_until;
         if (splash && (kd & (KEY_TOUCH | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_START))) { g_splash_until = 0; splash = 0; kd = 0; }
         if (splash) kd = 0;
+
+        if (kd & KEY_TOUCH) { g_ripple_x = tp.px; g_ripple_y = tp.py; g_ripple_t = now_ms(); }
 
         if (A.modal != MODAL_NONE) {
             input_modal(kd, &tp);
@@ -2404,6 +2527,22 @@ int main(void)
         if (A.quit) break;
         if (!nerr) game_tick();
 
+        if (A.state != shown_state) { shown_state = A.state; g_trans_t = now_ms(); g_hl_y = -1; }
+        float tp_ = (now_ms() - g_trans_t) / 180.0f;
+        if (tp_ > 1) tp_ = 1;
+        float te = 1 - (1 - tp_) * (1 - tp_) * (1 - tp_);   /* ease-out */
+
+        /* frame cost, logged every 10 s (helps diagnose network starvation) */
+        perf_cpu += C3D_GetProcessingTime();
+        perf_gpu += C3D_GetDrawingTime();
+        perf_n++;
+        if (osGetTime() - perf_t > 10000) {
+            applog("frame: cpu %.1f ms, gpu %.1f ms avg over %d frames", perf_cpu / perf_n, perf_gpu / perf_n, perf_n);
+            perf_t = osGetTime();
+            perf_cpu = perf_gpu = 0;
+            perf_n = 0;
+        }
+
         C2D_TextBufClear(g_tb);
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
@@ -2418,6 +2557,8 @@ int main(void)
             C3D_FrameEnd(0);
             continue;
         }
+        C2D_ViewReset();
+        C2D_ViewTranslate((1 - te) * 14, 0);  /* new screens slide in */
         switch (A.state) {
         case ST_TOKEN: top_token(); break;
         case ST_LOADING: top_loading(); break;
@@ -2429,11 +2570,15 @@ int main(void)
         case ST_SETTINGS: top_settings(); break;
         case ST_GAME: top_game(); break;
         }
+        C2D_ViewReset();
+        if (te < 1) ui_rect(0, 0, 400, 240, RGBA(0x16, 0x15, 0x12, (u8)(200 * (1 - te))));
         if (A.state != ST_GAME) draw_toast(186);
         if (A.modal != MODAL_NONE) ui_rect(0, 0, 400, 240, C_SHADE);
 
         C2D_TargetClear(bot, C_BG);
         C2D_SceneBegin(bot);
+        C2D_ViewReset();
+        C2D_ViewTranslate((1 - te) * 14, 0);
         switch (A.state) {
         case ST_TOKEN: bottom_token(); break;
         case ST_LOADING: bottom_loading(); break;
@@ -2445,7 +2590,10 @@ int main(void)
         case ST_SETTINGS: bottom_settings(); break;
         case ST_GAME: bottom_game(); break;
         }
+        C2D_ViewReset();
+        if (te < 1) ui_rect(0, 0, 320, 240, RGBA(0x16, 0x15, 0x12, (u8)(200 * (1 - te))));
         if (A.modal != MODAL_NONE) draw_modal_bottom();
+        draw_ripple();
 
         C3D_FrameEnd(0);
     }

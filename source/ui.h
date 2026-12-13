@@ -56,6 +56,14 @@ void  ui_header(const char *title, const char *right);
 void  ui_hintbar(const char *hints);
 int   ui_hit(const touchPosition *t, float x, float y, float w, float h);
 
+enum {
+    ICON_PLAY, ICON_FRIENDS, ICON_CPU, ICON_LIST, ICON_MAIL, ICON_GEAR, ICON_POWER, ICON_FLAG, ICON_DRAW,
+    ICON_UNDO, ICON_FLIP, ICON_HOME, ICON_LIVE, ICON_AGAIN, ICON_BACK, ICON_TROPHY, ICON_PREV, ICON_NEXT
+};
+/* s = icon box size in px; bg is used for cut-outs (e.g. the hole in the gear). */
+void  ui_icon(int icon, float cx, float cy, float s, u32 c, u32 bg);
+void  ui_icon_button(float x, float y, float w, float h, int icon, const char *label, int style, int focused);
+
 /* Toggle / chip helpers */
 void  ui_chip(float x, float y, const char *label, u32 bg, u32 fg);
 

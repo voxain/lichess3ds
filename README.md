@@ -15,9 +15,9 @@ An unofficial [Lichess](https://lichess.org) client for the Nintendo 3DS, writte
 - **Move history**: step back and forward through the game with L / R, jump back to the live position
   with Y; the move you're looking at is highlighted in the move list
 - **Sounds** for moves, captures, checks, game start/end, low time and challenges (synthesized in-app)
-- **Settings**: 8 piece sets, 7 board themes, sound and volume, animation speed, move hints,
+- **Settings**: 8 piece sets, 13 board themes (6 of them dark), sound and volume, animation speed, move hints,
   coordinates, drag on/off, keep-awake during live games
-- Clocks, captured pieces and material balance, draw offers, resign/abort with confirmation,
+- Clocks, captured pieces and material balance, draw offers, takebacks, resign/abort with confirmation,
   board flip, automatic reconnect
 - **Safety nets**: leaving a live game, resigning, quitting and accepting a challenge mid-game all ask
   first; during live games the app keeps running with the lid closed (setting) so you don't drop out
@@ -67,12 +67,13 @@ the Lichess website at any time.
 | Option rows | Left / Right, or tap `<` `>` | Change value |
 | Board | Drag a piece, or tap piece then square | Move |
 | Board | D-pad + A | Move with the cursor |
-| Board | L / R (hold to repeat) | Step back / forward through the moves |
-| Board | Y, tap the board, or **Live** | Return to the current position |
-| Board | Y (when offered) | Decline a draw offer |
+| Board | L / R (hold to repeat), or the ◀ ▶ buttons | Step back / forward through the moves |
+| Board | Y, tap the board, or the ▶▶ button | Return to the current position |
+| Board | Y (when offered) | Decline a draw offer or takeback request |
+| Board | Undo button | Ask for a takeback, or accept your opponent's request |
 | Board | B | Deselect |
-| Board | SELECT / **Flip** | Flip the board |
-| Board | **Draw** / **Accept draw** | Offer or accept a draw |
+| Board | SELECT / flip button | Flip the board |
+| Board | ½ button | Offer or accept a draw |
 | Board | **Resign** / **Abort** | Resign, or abort before move 2 (asks first) |
 | Board | START / **Menu** | Back to the menu (asks first during a live game) |
 | Anywhere | X | Incoming challenges |
