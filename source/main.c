@@ -97,7 +97,8 @@ static const PzTheme PZ_THEMES[] = {
 #define N_PZ_THEMES (int)(sizeof PZ_THEMES / sizeof PZ_THEMES[0])
 static const char *PZ_DIFFS[] = {"easiest", "easier", "normal", "harder", "hardest"};
 static const char *PZ_DIFF_LABELS[] = {"Easiest", "Easier", "Normal", "Harder", "Hardest"};
-enum { PZS_LICHESS_DAILY, PZS_CHESSCOM_DAILY, PZS_CHESSCOM_RANDOM, PZS_LICHESS_THEME };
+enum { PZS_LICHESS_DAILY, PZS_CHESSCOM_DAILY, PZS_CHESSCOM_RANDOM, PZS_LICHESS_THEME, PZS_OFFLINE };
+#define PZ_PACK_PATH "romfs:/puzzles.dat"
 
 #define TRAIN_SAVE "sdmc:/3ds/lichess3ds/training.sav"
 
@@ -226,8 +227,9 @@ static struct {
     int sleep_blocked;
     u64 rep_start, rep_last;
     int setup_scroll;
-    int pz_loading, pz_source, pz_sel, pz_noauth_retry;
+    int pz_loading, pz_source, pz_sel, pz_noauth_retry, pz_scroll;
     char pz_error[96];
+    int offline; /* no Lichess session: only training, offline puzzles and settings */
 } A;
 
 /* Saved puzzle so Retry can restart it */
@@ -491,6 +493,22 @@ static void start_loading(void)
     net_request(REQ_ACCOUNT, 0, "GET", "/api/account", NULL);
 }
 
+static int menu_needs_lichess(int i);
+
+/* Offline mode: no Lichess session. Training, the offline puzzle pack and settings still work;
+ * web puzzles too if there is a connection. */
+static void go_offline(const char *why)
+{
+    applog("offline mode: %s", why ? why : "chosen");
+    A.offline = 1;
+    A.error[0] = 0;
+    A.my_id[0] = A.my_name[0] = 0;
+    A.my_turn_count = A.ninc = 0;
+    if (menu_needs_lichess(A.menu_sel)) A.menu_sel = 3; /* MI_TRAIN */
+    go_menu();
+    if (why) toast("%s", why);
+}
+
 static void start_waiting(int kind, const char *fmt, ...)
 {
     va_list ap;
@@ -611,6 +629,8 @@ static void start_ai(void)
 static void start_training(void);
 static void start_puzzle_from_saved(void);
 static void fetch_puzzle(int source);
+static int wifi_up(void);
+static int g_net_ok, g_ac_ok;
 
 static void play_again(void)
 {
@@ -1314,7 +1334,7 @@ static void start_review(void)
 static void puzzle_submit(int win)
 {
     Game *g = &A.game;
-    if (!S.pz_rated || g->pz_submitted || (g_pz.source != PZS_LICHESS_DAILY && g_pz.source != PZS_LICHESS_THEME) || !g_pz.id[0])
+    if (A.offline || !S.pz_rated || g->pz_submitted || (g_pz.source != PZS_LICHESS_DAILY && g_pz.source != PZS_LICHESS_THEME) || !g_pz.id[0])
         return;
     g->pz_submitted = 1;
     char path[96], body[128];
@@ -1666,8 +1686,148 @@ static int load_chesscom_puzzle(const char *body, int random, char *err, size_t 
     return 1;
 }
 
+/* ---- Offline puzzle pack (romfs:/puzzles.dat, built from the CC0 Lichess puzzle database) ---- */
+/* One puzzle per line: "id|rating|themebits(hex)|fen|moves" (see tools/make_puzzle_pack.py). */
+static char *g_pack;
+static u32 *g_pack_off;
+static int g_pack_n, g_pack_tried;
+static int g_pack_recent[48], g_pack_rpos;
+static u32 g_rng;
+
+static u32 rng_next(void)
+{
+    if (!g_rng) g_rng = (u32)osGetTime() | 1;
+    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5;
+    return g_rng;
+}
+
+static int pack_load(void)
+{
+    if (g_pack || g_pack_tried) return g_pack_n > 0;
+    g_pack_tried = 1;
+    FILE *f = fopen(PZ_PACK_PATH, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0 || !(g_pack = malloc(len + 1))) { fclose(f); return 0; }
+    len = (long)fread(g_pack, 1, len, f);
+    fclose(f);
+    g_pack[len] = 0;
+    int lines = 0;
+    for (long i = 0; i < len; i++) if (g_pack[i] == '\n') lines++;
+    g_pack_off = malloc(sizeof(u32) * (lines + 1));
+    if (!g_pack_off) { free(g_pack); g_pack = NULL; return 0; }
+    char *p = g_pack;
+    while (*p) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        if (*p) g_pack_off[g_pack_n++] = (u32)(p - g_pack);
+        if (!e) break;
+        p = e + 1;
+    }
+    for (int i = 0; i < 48; i++) g_pack_recent[i] = -1;
+    applog("puzzle pack: %d puzzles", g_pack_n);
+    return g_pack_n > 0;
+}
+
+static int pack_rating(int i, u32 *bits)
+{
+    const char *p = strchr(g_pack + g_pack_off[i], '|');
+    if (!p) return 0;
+    int r = atoi(p + 1);
+    p = strchr(p + 1, '|');
+    if (bits) *bits = p ? (u32)strtoul(p + 1, NULL, 16) : 0;
+    return r;
+}
+
+static int pack_recent(int i)
+{
+    for (int k = 0; k < 48; k++) if (g_pack_recent[k] == i) return 1;
+    return 0;
+}
+
+/* Pick a puzzle for the current theme and difficulty: a fixed target rating per difficulty
+ * (900..2100), widening the window until something unseen turns up. */
+static int pack_pick(void)
+{
+    int theme = S.pz_theme % N_PZ_THEMES, target = 900 + 300 * (S.pz_diff % 5);
+    static const int WIN[] = {150, 300, 600, 5000};
+    for (int w = 0; w < 4; w++) {
+        for (int allow_recent = 0; allow_recent < 2; allow_recent++) {
+            int count = 0;
+            for (int pass = 0; pass < 2; pass++) {
+                int want = pass ? (int)(rng_next() % (u32)count) : 0, k = 0;
+                for (int i = 0; i < g_pack_n; i++) {
+                    u32 bits;
+                    int r = pack_rating(i, &bits);
+                    if (theme && !(bits >> theme & 1)) continue;
+                    if (r < target - WIN[w] || r > target + WIN[w]) continue;
+                    if (!allow_recent && pack_recent(i)) continue;
+                    if (!pass) count++;
+                    else if (k++ == want) return i;
+                }
+                if (!count) break;
+            }
+        }
+    }
+    return -1;
+}
+
+static int load_pack_puzzle(char *err, size_t en)
+{
+    if (!pack_load()) { copy(err, en, "The offline puzzle pack is missing from this build"); return 0; }
+    int i = pack_pick();
+    if (i < 0) { copy(err, en, "No offline puzzles for this theme"); return 0; }
+    char line[256];
+    copy(line, sizeof line, g_pack + g_pack_off[i]);
+    char *f[5];
+    int nf = 0;
+    for (char *p = line; nf < 5;) {
+        f[nf++] = p;
+        char *e = strchr(p, '|');
+        if (!e) break;
+        *e = 0;
+        p = e + 1;
+    }
+    if (nf < 5) { copy(err, en, "Damaged puzzle in the offline pack"); return 0; }
+    memset(&g_pz, 0, sizeof g_pz);
+    if (!pos_from_fen(&g_pz.start, f[3])) { copy(err, en, "Bad puzzle position"); return 0; }
+    Position p = g_pz.start;
+    int first = 1;
+    for (char *t = strtok(f[4], " "); t; t = strtok(NULL, " ")) {
+        Move m;
+        if (!parse_uci(&p, t, &m)) break;
+        make_move(&p, m);
+        if (first) { move_to_uci(m, g_pz.setup); first = 0; }
+        else if (g_pz.n < 40) move_to_uci(m, g_pz.sol[g_pz.n++]);
+    }
+    if (!g_pz.n) { copy(err, en, "Couldn't read the puzzle solution"); return 0; }
+    g_pack_recent[g_pack_rpos++ % 48] = i;
+    u32 bits = (u32)strtoul(f[2], NULL, 16);
+    char themes[64] = "";
+    for (int k = 1, shown = 0; k < N_PZ_THEMES && shown < 2; k++) {
+        if (!(bits >> k & 1) || !strcmp(PZ_THEMES[k].key, "short") || !strcmp(PZ_THEMES[k].key, "long")) continue;
+        size_t L = strlen(themes);
+        snprintf(themes + L, sizeof themes - L, "%s%s", shown++ ? ", " : "", PZ_THEMES[k].label);
+    }
+    snprintf(g_pz.title, sizeof g_pz.title, "Offline: %s", PZ_THEMES[S.pz_theme % N_PZ_THEMES].label);
+    snprintf(g_pz.info, sizeof g_pz.info, "Rating %d%s%s", atoi(f[1]), themes[0] ? " | " : "", themes);
+    copy(g_pz.id, sizeof g_pz.id, f[0]);
+    g_pz.source = PZS_OFFLINE;
+    return 1;
+}
+
 static void fetch_puzzle(int source)
 {
+    if (source == PZS_OFFLINE) {
+        A.pz_loading = 0;
+        A.pz_source = source;
+        A.pz_error[0] = 0;
+        if (load_pack_puzzle(A.pz_error, sizeof A.pz_error)) start_puzzle_from_saved();
+        else { sound_play(SND_ERROR); if (A.state == ST_GAME) toast("%s", A.pz_error); }
+        return;
+    }
     A.pz_loading = 1;
     A.pz_source = source;
     A.pz_error[0] = 0;
@@ -1702,6 +1862,7 @@ static void handle_http(const Msg *m)
         copy(A.my_name, sizeof A.my_name, json_str(j, "username", A.my_id));
         json_free(j);
         if (!A.my_id[0]) { copy(A.error, sizeof A.error, "Unexpected response from /api/account"); break; }
+        A.offline = 0;
         start_events();
         A.playing_fetched = 0;
         go_menu();
@@ -1754,6 +1915,11 @@ static void handle_http(const Msg *m)
             A.pz_noauth_retry = 1;  /* token lacks puzzle:read: fall back to anonymous puzzles */
             toast("Your token can't read puzzles; using unrated puzzles");
             fetch_puzzle(PZS_LICHESS_THEME);
+            break;
+        }
+        if (!ok && m->code < 0 && m->tag == REQ_PZ_LICHESS && m->gen == PZS_LICHESS_THEME) {
+            toast("No connection: playing the offline puzzle pack");
+            fetch_puzzle(PZS_OFFLINE);
             break;
         }
         if (!ok) { copy(A.pz_error, sizeof A.pz_error, err); sound_play(SND_ERROR); if (A.state == ST_GAME) toast("%s", err); break; }
@@ -2091,7 +2257,7 @@ static void top_token(void)
             "3. Save it as SD:/3ds/lichess3ds/token.txt,\n"
             "    or tap Type token and enter it here.");
     if (A.error[0]) ui_text_fit(26, 186, 0.45f, C_RED, 0, 350, A.error);
-    ui_hintbar(G_A " Type token    " G_Y " Reload file    START Quit");
+    ui_hintbar(G_A " Type token    " G_Y " Reload file    " G_B " Offline    START Quit");
 }
 
 static void bottom_token(void)
@@ -2099,7 +2265,7 @@ static void bottom_token(void)
     bottom_pattern();
     ui_button(24, 30, 272, 54, "Type token", BTN_PRIMARY, 0);
     ui_button(24, 96, 272, 46, "Reload token.txt", BTN_NORMAL, 0);
-    ui_button(24, 154, 272, 46, "Quit", BTN_GHOST, 0);
+    ui_button(24, 154, 272, 46, A.my_id[0] ? "Back" : "Play offline", BTN_GHOST, 0);
 }
 
 static void input_token(u32 kd, const touchPosition *tp)
@@ -2115,7 +2281,11 @@ static void input_token(u32 kd, const touchPosition *tp)
     } else if ((touch && ui_hit(tp, 24, 96, 272, 46)) || (kd & KEY_Y)) {
         if (load_token()) start_loading();
         else copy(A.error, sizeof A.error, "No token found at SD:/3ds/lichess3ds/token.txt");
-    } else if ((touch && ui_hit(tp, 24, 154, 272, 46)) || (kd & KEY_START)) {
+    } else if ((touch && ui_hit(tp, 24, 154, 272, 46)) || (kd & KEY_B)) {
+        A.error[0] = 0;
+        if (A.my_id[0]) go_menu(); /* came here from Settings while signed in */
+        else go_offline(NULL);
+    } else if (kd & KEY_START) {
         A.quit = 1;
     }
 }
@@ -2136,23 +2306,29 @@ static void top_loading(void)
     ui_text(200, 84, 0.6f, C_RED, AL_CENTER | AL_VCENTER, "Couldn't connect");
     ui_text_fit(200, 118, 0.45f, C_TEXT, AL_CENTER | AL_VCENTER, 340, A.error);
     ui_text(200, 152, 0.45f, C_DIM, AL_CENTER | AL_VCENTER, "Check your Wi-Fi connection, then retry.");
-    ui_hintbar(G_A " Retry    START Quit");
+    ui_hintbar(G_A " Retry    " G_B " Play offline    START Quit");
 }
 
 static void bottom_loading(void)
 {
     bottom_pattern();
-    if (!A.error[0]) return;
-    ui_button(24, 50, 272, 54, "Retry", BTN_PRIMARY, 0);
-    ui_button(24, 120, 272, 46, "Change token", BTN_NORMAL, 0);
+    if (!A.error[0]) { ui_button(24, 170, 272, 46, "Play offline", BTN_GHOST, 0); return; }
+    ui_button(24, 30, 272, 54, "Retry", BTN_PRIMARY, 0);
+    ui_button(24, 96, 272, 46, "Play offline", BTN_NORMAL, 0);
+    ui_button(24, 154, 272, 46, "Change token", BTN_GHOST, 0);
 }
 
 static void input_loading(u32 kd, const touchPosition *tp)
 {
-    if (!A.error[0]) return;
     int touch = kd & KEY_TOUCH;
-    if ((kd & KEY_A) || (touch && ui_hit(tp, 24, 50, 272, 54))) start_loading();
-    else if (touch && ui_hit(tp, 24, 120, 272, 46)) { A.error[0] = 0; A.state = ST_TOKEN; }
+    if (!A.error[0]) {
+        /* A late account reply is ignored once we've left ST_LOADING. */
+        if ((kd & KEY_B) || (touch && ui_hit(tp, 24, 170, 272, 46))) go_offline(NULL);
+        return;
+    }
+    if ((kd & KEY_A) || (touch && ui_hit(tp, 24, 30, 272, 54))) start_loading();
+    else if ((kd & KEY_B) || (touch && ui_hit(tp, 24, 96, 272, 46))) go_offline(NULL);
+    else if (touch && ui_hit(tp, 24, 154, 272, 46)) { A.error[0] = 0; A.state = ST_TOKEN; }
     else if (kd & KEY_START) A.quit = 1;
 }
 
@@ -2172,7 +2348,7 @@ static const char *MENU_HELP[] = {
     "Send a challenge to a Lichess user.\nBlitz is allowed for direct challenges.",
     "Play the Lichess Stockfish AI online,\nfrom gentle level 1 to full-strength level 8.",
     "Offline practice against Stockfish running on\nyour 3DS, with move ratings, eval bar, hints\nand takebacks. Every coach feature is optional.",
-    "Today's Lichess and Chess.com puzzles,\nplus random Chess.com puzzles.",
+    "Lichess puzzles by theme, an offline puzzle\npack, and the Lichess and Chess.com\ndaily puzzles.",
     "Resume your ongoing games,\nincluding correspondence games.",
     "Accept or decline challenges sent to you.",
     "Piece sets, board colours, sounds,\nanimations and your account.",
@@ -2180,6 +2356,11 @@ static const char *MENU_HELP[] = {
 };
 static const int MENU_ICONS[] = {ICON_PLAY, ICON_FRIENDS, ICON_CPU, ICON_TARGET, ICON_PUZZLE, ICON_LIST, ICON_MAIL,
                                  ICON_GEAR, ICON_POWER};
+
+static int menu_needs_lichess(int i)
+{
+    return i == MI_SEEK || i == MI_FRIEND || i == MI_AI || i == MI_GAMES || i == MI_INCOMING;
+}
 
 #define TILE_W 100
 #define TILE_H 74
@@ -2190,20 +2371,29 @@ static float g_tile_x = -1, g_tile_y = -1;
 
 static void top_menu(void)
 {
-    ui_header("Lichess 3DS", A.my_name);
+    ui_header("Lichess 3DS", A.offline ? "Offline" : A.my_name);
     ui_card(12, 38, 376, 66, C_SURFACE);
-    ui_textf(26, 48, 0.62f, C_TEXT, 0, "Hi, %s", A.my_name[0] ? A.my_name : "player");
-    if (A.my_turn_count)
-        ui_textf(26, 76, 0.45f, C_ACCENT2, 0, "%d game%s waiting for your move", A.my_turn_count, A.my_turn_count > 1 ? "s are" : " is");
-    else
-        ui_text(26, 76, 0.45f, C_DIM, 0, "Ready for a game?");
-    if (A.ninc) ui_chip(300, 78, "Challenge!", C_BLUE, C_TEXT);
+    if (A.offline) {
+        ui_text(26, 48, 0.62f, C_TEXT, 0, "Offline mode");
+        if (menu_needs_lichess(A.menu_sel))
+            ui_text(26, 76, 0.45f, C_AMBER, 0, A.token[0] ? "Needs Lichess. Press " G_A " to connect." : "Needs Lichess. Press " G_A " to sign in.");
+        else
+            ui_text(26, 76, 0.45f, C_DIM, 0, "Training, offline puzzles and settings work here.");
+    } else {
+        ui_textf(26, 48, 0.62f, C_TEXT, 0, "Hi, %s", A.my_name[0] ? A.my_name : "player");
+        if (A.my_turn_count)
+            ui_textf(26, 76, 0.45f, C_ACCENT2, 0, "%d game%s waiting for your move", A.my_turn_count, A.my_turn_count > 1 ? "s are" : " is");
+        else
+            ui_text(26, 76, 0.45f, C_DIM, 0, "Ready for a game?");
+        if (A.ninc) ui_chip(300, 78, "Challenge!", C_BLUE, C_TEXT);
+    }
 
     ui_card(12, 112, 376, 100, C_SURFACE);
     ui_icon(MENU_ICONS[A.menu_sel], 36, 136, 20, C_ACCENT2, C_SURFACE);
     ui_text(56, 126, 0.55f, C_TEXT, 0, MENU_LABELS[A.menu_sel]);
     ui_text(26, 152, 0.45f, C_DIM, 0, MENU_HELP[A.menu_sel]);
-    ui_hintbar(G_DPAD " Select    " G_A " Open    " G_X " Challenges    START Quit");
+    ui_hintbar(A.offline ? G_DPAD " Select    " G_A " Open    START Quit"
+                         : G_DPAD " Select    " G_A " Open    " G_X " Challenges    START Quit");
 }
 
 static void bottom_menu(void)
@@ -2218,8 +2408,14 @@ static void bottom_menu(void)
         int under = sel && g_tile_x > x - 6 && g_tile_x < x + 6 && g_tile_y > y - 6 && g_tile_y < y + 6;
         u32 bg = under ? C_SURFACE3 : C_SURFACE;
         float bob = sel ? 1.5f * pulse(0.006f) : 0;
-        ui_icon(MENU_ICONS[i], x + TILE_W / 2, y + 28 - bob, 26, sel ? C_ACCENT2 : (i == MI_EXIT ? C_FAINT : C_DIM), bg);
-        ui_text(x + TILE_W / 2, y + 58, 0.46f, i == MI_EXIT ? C_DIM : C_TEXT, AL_CENTER | AL_VCENTER, MENU_TILES[i]);
+        int locked = A.offline && menu_needs_lichess(i);
+        u32 ic = locked ? C_FAINT : sel ? C_ACCENT2 : (i == MI_EXIT ? C_FAINT : C_DIM);
+        ui_icon(MENU_ICONS[i], x + TILE_W / 2, y + 28 - bob, 26, ic, bg);
+        ui_text(x + TILE_W / 2, y + 58, 0.46f, locked || i == MI_EXIT ? C_DIM : C_TEXT, AL_CENTER | AL_VCENTER, MENU_TILES[i]);
+        if (locked) {
+            /* small "offline" dot in the corner */
+            C2D_DrawCircleSolid(x + TILE_W - 12, y + 12, 0.5f, 4, C_FAINT);
+        }
         char badge[8] = "";
         u32 bc = C_ACCENT;
         if (i == MI_GAMES && A.my_turn_count) snprintf(badge, sizeof badge, "%d", A.my_turn_count);
@@ -2243,6 +2439,12 @@ static void open_setup(int kind)
 static void menu_activate(int i)
 {
     sound_play(SND_CLICK);
+    if (A.offline && menu_needs_lichess(i)) {
+        if (!A.token[0]) { A.error[0] = 0; A.state = ST_TOKEN; }
+        else if (!wifi_up()) { toast("No internet connection"); sound_play(SND_ERROR); }
+        else start_loading();
+        return;
+    }
     switch (i) {
     case MI_SEEK: open_setup(SETUP_SEEK); break;
     case MI_FRIEND: open_setup(SETUP_FRIEND); break;
@@ -2265,7 +2467,7 @@ static void input_menu(u32 kd, u32 kh, const touchPosition *tp)
     if (repeat_key(kd, kh, KEY_UP)) sel = (sel + MI_COUNT - 3) % MI_COUNT;
     if (sel != A.menu_sel) { A.menu_sel = sel; sound_play(SND_CLICK); }
     if (kd & KEY_A) menu_activate(A.menu_sel);
-    if (kd & KEY_X) open_incoming();
+    if ((kd & KEY_X) && !A.offline) open_incoming();
     if (kd & KEY_START) A.modal = MODAL_QUIT;
     if (kd & KEY_TOUCH)
         for (int i = 0; i < MI_COUNT; i++)
@@ -2514,25 +2716,36 @@ static void input_setup(u32 kd, u32 kh, const touchPosition *tp)
 /* Screens: puzzles                                                          */
 /* ======================================================================== */
 
-enum { PR_THEME, PR_DIFF, PR_PLAY, PR_LDAILY, PR_CDAILY, PR_CRANDOM, PR_BACK, PR_COUNT };
+enum { PR_THEME, PR_DIFF, PR_PLAY, PR_OFFLINE, PR_LDAILY, PR_CDAILY, PR_CRANDOM, PR_BACK, PR_COUNT };
+#define PZ_VISIBLE 7
+
+static int wifi_up(void)
+{
+    u32 st = 0;
+    if (!g_net_ok) return 0;
+    if (!g_ac_ok || ACU_GetWifiStatus(&st) != 0) return 1; /* unknown: let the request decide */
+    return st != 0;
+}
 
 static void top_puzzles(void)
 {
-    ui_header("Puzzles", A.my_name);
+    ui_header("Puzzles", A.offline ? "Offline" : A.my_name);
     ui_card(12, 38, 376, 172, C_SURFACE);
     ui_icon(ICON_PUZZLE, 36, 62, 22, C_ACCENT2, C_SURFACE);
-    static const char *TITLE[PR_COUNT] = {"Lichess puzzles", "Lichess puzzles", "Lichess puzzles", "Lichess daily puzzle",
-                                          "Chess.com daily puzzle", "Random Chess.com puzzle", "Back"};
+    static const char *TITLE[PR_COUNT] = {"Puzzles by theme", "Puzzles by theme", "Lichess puzzles", "Offline puzzles",
+                                          "Lichess daily puzzle", "Chess.com daily puzzle", "Random Chess.com puzzle", "Back"};
     static const char *HELP[PR_COUNT] = {
-        "Endless puzzles from the Lichess database,\nby theme. Pick a theme with " G_DPAD ".",
-        "Difficulty is relative to your Lichess puzzle\nrating (1500 if puzzles aren't rated).",
-        "", "Today's Lichess puzzle, the same for everyone.", "Today's Chess.com puzzle.",
+        "Pick a theme with " G_DPAD ". It applies to online\nLichess puzzles and the offline pack.",
+        "Online, difficulty is relative to your Lichess\npuzzle rating (1500 if puzzles aren't rated).\nOffline it runs from about 900 to 2100.",
+        "",
+        "Thousands of puzzles from the Lichess database,\nbuilt into the app. No internet needed;\nresults stay on your 3DS.",
+        "Today's Lichess puzzle, the same for everyone.", "Today's Chess.com puzzle.",
         "A random puzzle from the Chess.com daily archive.", "Return to the menu.",
     };
     ui_text(58, 52, 0.58f, C_TEXT, 0, TITLE[A.pz_sel]);
     if (A.pz_sel == PR_PLAY)
-        ui_text(26, 84, 0.45f, C_DIM, 0, S.pz_rated ? "Rated: results count toward your Lichess puzzle\nrating (Settings > Rated puzzles)."
-                                                    : "Unrated: results stay on your 3DS. Turn on\nSettings > Rated puzzles to count them.");
+        ui_text(26, 84, 0.45f, C_DIM, 0, S.pz_rated && !A.offline ? "Rated: results count toward your Lichess puzzle\nrating (Settings > Rated puzzles)."
+                                                    : "Unrated: results stay on your 3DS. Without a\nconnection, the offline pack is used instead.");
     else ui_text(26, 84, 0.45f, C_DIM, 0, HELP[A.pz_sel]);
     ui_textf(26, 140, 0.45f, C_TEXT, 0, "%s  |  %s", PZ_THEMES[S.pz_theme % N_PZ_THEMES].label, PZ_DIFF_LABELS[S.pz_diff % 5]);
     if (A.pz_loading) { draw_spinner(36, 186, 7); ui_text(52, 186, 0.45f, C_DIM, AL_VCENTER, "Loading..."); }
@@ -2542,21 +2755,28 @@ static void top_puzzles(void)
 
 static void bottom_puzzles(void)
 {
-    for (int i = 0; i < PR_COUNT; i++) draw_row_bg(4 + i * ROW_H, i == PR_PLAY ? 3 : 0);
-    draw_row_highlight(A.pz_sel, A.pz_sel == PR_PLAY ? 3 : 0);
-    for (int i = 0; i < PR_COUNT; i++) {
+    if (A.pz_sel < A.pz_scroll) A.pz_scroll = A.pz_sel;
+    if (A.pz_sel >= A.pz_scroll + PZ_VISIBLE) A.pz_scroll = A.pz_sel - PZ_VISIBLE + 1;
+    for (int i = 0; i < PZ_VISIBLE; i++) draw_row_bg(4 + i * ROW_H, A.pz_scroll + i == PR_PLAY ? 3 : 0);
+    draw_row_highlight(A.pz_sel - A.pz_scroll, A.pz_sel == PR_PLAY ? 3 : 0);
+    for (int i = 0; i < PZ_VISIBLE; i++) {
+        int r = A.pz_scroll + i;
         float y = 4 + i * ROW_H;
-        int sel = i == A.pz_sel;
-        switch (i) {
+        int sel = r == A.pz_sel;
+        switch (r) {
         case PR_THEME: draw_row(y, "Theme", PZ_THEMES[S.pz_theme % N_PZ_THEMES].label, sel, 0); break;
         case PR_DIFF: draw_row(y, "Difficulty", PZ_DIFF_LABELS[S.pz_diff % 5], sel, 0); break;
         case PR_PLAY: draw_row(y, "Play Lichess puzzles", NULL, sel, 3); break;
+        case PR_OFFLINE: draw_row(y, "Play offline puzzles", NULL, sel, 1); break;
         case PR_LDAILY: draw_row(y, "Lichess daily puzzle", NULL, sel, 1); break;
         case PR_CDAILY: draw_row(y, "Chess.com daily puzzle", NULL, sel, 1); break;
         case PR_CRANDOM: draw_row(y, "Random Chess.com puzzle", NULL, sel, 1); break;
         case PR_BACK: draw_row(y, "Back", NULL, sel, 1); break;
         }
     }
+    float track = PZ_VISIBLE * ROW_H - 8, thumb = track * PZ_VISIBLE / PR_COUNT;
+    ui_rrect(314, 6, 3, track, 1, C_SURFACE);
+    ui_rrect(314, 6 + (track - thumb) * A.pz_scroll / (PR_COUNT - PZ_VISIBLE), 3, thumb, 1, C_FAINT);
 }
 
 static void puzzles_change(int r, int d)
@@ -2567,13 +2787,27 @@ static void puzzles_change(int r, int d)
     sound_play(SND_CLICK);
 }
 
+static int puzzles_need_net(void)
+{
+    if (wifi_up()) return 1;
+    copy(A.pz_error, sizeof A.pz_error, "No internet connection. Offline puzzles still work.");
+    sound_play(SND_ERROR);
+    return 0;
+}
+
 static void puzzles_activate(int r)
 {
     switch (r) {
-    case PR_PLAY: sound_play(SND_CLICK); settings_save(); fetch_puzzle(PZS_LICHESS_THEME); break;
-    case PR_LDAILY: sound_play(SND_CLICK); fetch_puzzle(PZS_LICHESS_DAILY); break;
-    case PR_CDAILY: sound_play(SND_CLICK); fetch_puzzle(PZS_CHESSCOM_DAILY); break;
-    case PR_CRANDOM: sound_play(SND_CLICK); fetch_puzzle(PZS_CHESSCOM_RANDOM); break;
+    case PR_PLAY:
+        sound_play(SND_CLICK);
+        settings_save();
+        if (wifi_up()) fetch_puzzle(PZS_LICHESS_THEME);
+        else { toast("No connection: playing the offline puzzle pack"); fetch_puzzle(PZS_OFFLINE); }
+        break;
+    case PR_OFFLINE: sound_play(SND_CLICK); settings_save(); fetch_puzzle(PZS_OFFLINE); break;
+    case PR_LDAILY: if (puzzles_need_net()) { sound_play(SND_CLICK); fetch_puzzle(PZS_LICHESS_DAILY); } break;
+    case PR_CDAILY: if (puzzles_need_net()) { sound_play(SND_CLICK); fetch_puzzle(PZS_CHESSCOM_DAILY); } break;
+    case PR_CRANDOM: if (puzzles_need_net()) { sound_play(SND_CLICK); fetch_puzzle(PZS_CHESSCOM_RANDOM); } break;
     case PR_BACK: settings_save(); go_menu(); break;
     default: puzzles_change(r, 1); break;
     }
@@ -2590,12 +2824,14 @@ static void input_puzzles(u32 kd, u32 kh, const touchPosition *tp)
     if (kd & KEY_B) { settings_save(); go_menu(); return; }
     if (kd & KEY_TOUCH) {
         int i = (tp->py - 4) / ROW_H;
-        if (i < 0 || i >= PR_COUNT || tp->px < 8 || tp->px >= 312) return;
-        A.pz_sel = i;
-        if (i == PR_THEME || i == PR_DIFF) {
-            if (tp->px >= 140 && tp->px < 230) puzzles_change(i, -1);
-            else if (tp->px >= 230) puzzles_change(i, 1);
-        } else puzzles_activate(i);
+        if (i < 0 || i >= PZ_VISIBLE || tp->px < 8 || tp->px >= 312) return;
+        int r = A.pz_scroll + i;
+        if (r >= PR_COUNT) return;
+        A.pz_sel = r;
+        if (r == PR_THEME || r == PR_DIFF) {
+            if (tp->px >= 140 && tp->px < 230) puzzles_change(r, -1);
+            else if (tp->px >= 230) puzzles_change(r, 1);
+        } else puzzles_activate(r);
     }
 }
 
@@ -2678,7 +2914,7 @@ static void draw_preview_board(float x0, float y0, float s)
 
 static void top_settings(void)
 {
-    ui_header("Settings", A.my_name);
+    ui_header("Settings", A.offline ? "Offline" : A.my_name);
     int r = A.set_sel;
     if (r == SR_PIECES || r == SR_BOARD || r == SR_COORDS) {
         draw_preview_board(12, 36, 22);
@@ -2719,8 +2955,9 @@ static void top_settings(void)
             "Use a different Lichess account.", "", "Save settings and return to the menu.",
         };
         ui_card(12, 38, 376, 100, C_SURFACE);
-        ui_text(26, 50, 0.6f, C_TEXT, 0, SETTINGS_LABELS[r]);
-        ui_text(26, 80, 0.45f, C_DIM, 0, HELP[r]);
+        int signin = r == SR_TOKEN && A.offline;
+        ui_text(26, 50, 0.6f, C_TEXT, 0, signin ? "Sign in to Lichess" : SETTINGS_LABELS[r]);
+        ui_text(26, 80, 0.45f, C_DIM, 0, signin ? "Enter a Lichess API token to play online.\nYou can come back to offline mode from there." : HELP[r]);
         if (r == SR_SOUND && !sound_available())
             ui_text(26, 150, 0.45f, C_AMBER, 0, "Audio isn't available: dspfirm.cdc is missing.");
     }
@@ -2738,7 +2975,8 @@ static void bottom_settings(void)
         int r = A.set_scroll + i;
         settings_value(r, v, sizeof v);
         int kind = (r == SR_TOKEN || r == SR_ABOUT || r == SR_BACK) ? 1 : 0;
-        draw_row(4 + i * ROW_H, SETTINGS_LABELS[r], v[0] ? v : NULL, r == A.set_sel, kind);
+        const char *label = r == SR_TOKEN && A.offline ? "Sign in to Lichess" : SETTINGS_LABELS[r];
+        draw_row(4 + i * ROW_H, label, v[0] ? v : NULL, r == A.set_sel, kind);
     }
     /* scroll indicator */
     float track = SET_VISIBLE * ROW_H - 8, thumb = track * SET_VISIBLE / SR_COUNT;
@@ -3375,7 +3613,7 @@ static void bottom_game(void)
     ui_icon_button(PX1, PY(1), PW, PH, ICON_FLIP, NULL, BTN_NORMAL, 0);
     if (g->over) {
         int again = g->local || (A.last_action >= 0 && g->my_color >= 0);
-        const char *al = g->local == LOCAL_PUZZLE ? (g_pz.source == PZS_LICHESS_THEME || g_pz.source == PZS_CHESSCOM_RANDOM ? "Next" : "Retry")
+        const char *al = g->local == LOCAL_PUZZLE ? (g_pz.source == PZS_LICHESS_THEME || g_pz.source == PZS_CHESSCOM_RANDOM || g_pz.source == PZS_OFFLINE ? "Next" : "Retry")
                        : g->local == LOCAL_TRAIN ? "New game" : "Again";
         ui_icon_button(PX0, PY(2), PW * 2 + 2, PH, ICON_AGAIN, al, again ? BTN_PRIMARY : BTN_DISABLED, 0);
         int can_review = !g->reviewing && !g->reviewed && g->ply > 0;
@@ -3549,7 +3787,8 @@ static void input_game(u32 kd, u32 kh, u32 ku, const touchPosition *tp)
         case 4: case 5:
             if (g->over) {
                 if (g->local == LOCAL_PUZZLE) {
-                    if (g_pz.source == PZS_LICHESS_THEME || g_pz.source == PZS_CHESSCOM_RANDOM) { fetch_puzzle(g_pz.source); toast("Loading the next puzzle..."); }
+                    if (g_pz.source == PZS_OFFLINE) fetch_puzzle(PZS_OFFLINE);
+                    else if (g_pz.source == PZS_LICHESS_THEME || g_pz.source == PZS_CHESSCOM_RANDOM) { fetch_puzzle(g_pz.source); toast("Loading the next puzzle..."); }
                     else start_puzzle_from_saved();
                 }
                 else if (g->local == LOCAL_TRAIN) start_training();
@@ -3687,8 +3926,12 @@ int main(void)
 
     int nerr = net_init();
     applog("net_init: %d", nerr);
-    if (nerr) { A.state = ST_LOADING; snprintf(A.error, sizeof A.error, "Network init failed (%d)", nerr); }
-    else if (load_token()) start_loading();
+    g_ac_ok = acInit() == 0;
+    g_net_ok = nerr == 0;
+    int have_token = load_token();
+    if (nerr) go_offline("Network unavailable: offline mode");
+    else if (have_token && !wifi_up()) go_offline("No internet connection: offline mode");
+    else if (have_token) start_loading();
     else A.state = ST_TOKEN;
 
     State shown_state = A.state;
@@ -3813,6 +4056,7 @@ int main(void)
     applog_close();
     C2D_Fini();
     C3D_Fini();
+    if (g_ac_ok) acExit();
     romfsExit();
     gfxExit();
     return 0;

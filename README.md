@@ -17,7 +17,11 @@ An unofficial [Lichess](https://lichess.org) client for the Nintendo 3DS, writte
   shows the best continuation while you step through
 - **Saved training games**: an unfinished training game is kept on the SD card; "Continue saved game"
   picks it up
-- **Puzzles**: endless Lichess puzzles by theme (23 themes, 5 difficulties), the Lichess and Chess.com
+- **Offline mode**: without a token or an internet connection, choose *Play offline*. Training,
+  game review, the offline puzzle pack and settings all work; the online tiles are dimmed and connect
+  (or ask for a token) when opened
+- **Puzzles**: endless Lichess puzzles by theme (23 themes, 5 difficulties), an offline pack of a few
+  thousand puzzles from the Lichess puzzle database built into the app, the Lichess and Chess.com
   daily puzzles and random Chess.com puzzles, with hints and the solution on demand. With
   Settings > Rated puzzles on, Lichess puzzle results count toward your Lichess puzzle rating
   (Chess.com's API is read-only, so those are always local)
@@ -54,8 +58,8 @@ the AI. Bullet isn't possible. Engine help is forbidden, as on the website.
 ## Requirements
 
 - A 3DS / 2DS / New 3DS with custom firmware (Luma3DS)
-- Wi-Fi
-- A Lichess **personal API token** with these scopes:
+- For online play: Wi-Fi and a Lichess **personal API token** (training and offline puzzles need
+  neither) with these scopes:
   `board:play`, `challenge:read`, `challenge:write`
   (add `puzzle:read` and `puzzle:write` if you want rated puzzles).
   Create it at <https://lichess.org/account/oauth/token>.
@@ -148,6 +152,9 @@ cc -O2 -Isource tests/test_host.c source/chess.c source/json.c -o test_host && .
 - `tools/fetch_pieces.sh`, `tools/render_art.py`, `art/*.svg`: build-time artwork
 
 ## Piece sets and artwork
+
+The offline puzzle pack is built at compile time from the
+[Lichess puzzle database](https://database.lichess.org/#puzzles) (CC0) by `tools/make_puzzle_pack.py`.
 
 `tools/fetch_pieces.sh` downloads piece sets from the
 [Lichess repository](https://github.com/lichess-org/lila/tree/master/public/piece) and renders each

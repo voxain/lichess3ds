@@ -27,12 +27,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install host tools
-        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates librsvg2-bin python3
+        run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates librsvg2-bin python3 zstd
 
       - name: Fetch CA certificate bundle
         run: |
           mkdir -p romfs
           curl -fsSL -o romfs/cacert.pem https://curl.se/ca/cacert.pem
+
+      - name: Offline puzzle pack (Lichess puzzle database, CC0)
+        run: |
+          # Only the first part of the database is needed; head stops the download early.
+          curl -fsSL https://database.lichess.org/lichess_db_puzzle.csv.zst | zstd -dc 2>/dev/null | head -n 400000 > /tmp/puzzles.csv || true
+          wc -l /tmp/puzzles.csv
+          python3 tools/make_puzzle_pack.py romfs/puzzles.dat 60 < /tmp/puzzles.csv \
+            || { echo "::warning::offline puzzle pack not built"; rm -f romfs/puzzles.dat; }
+          ls -l romfs/puzzles.dat || true
 
       - name: Render piece sets
         run: sh tools/fetch_pieces.sh

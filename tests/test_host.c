@@ -115,6 +115,19 @@ int main(void)
     CHECK(json_parse("{\"a\":1} x") == NULL, "json reject garbage");
     CHECK(json_parse("") == NULL, "json reject empty");
 
+    {   /* offline puzzle pack format: FEN before the opponent's move, then UCI moves (Lichess DB 00008) */
+        Position p;
+        CHECK(pos_from_fen(&p, "r6k/pp2r2p/4Rp1Q/3p4/8/1N1P2R1/PqP2bPP/7K b - - 0 24"), "pack fen");
+        char mv[] = "f2g3 e6e7 b2b1 b3c1 b1c1 h6c1";
+        int n = 0;
+        for (char *t = strtok(mv, " "); t; t = strtok(NULL, " ")) {
+            Move m;
+            if (!parse_uci(&p, t, &m)) { CHECK(0, "pack move %s illegal", t); break; }
+            make_move(&p, m);
+            n++;
+        }
+        CHECK(n == 6, "pack moves applied: %d", n);
+    }
     printf(fails ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", fails);
     return fails != 0;
 }
